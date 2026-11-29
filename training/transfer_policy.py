@@ -431,8 +431,10 @@ class TransferPolicyController:
         self.fo_card_loss_weight = float(fo.get("card_loss_weight", 0.1))
         self.fo_gate_loss_weight = float(fo.get("gate_loss_weight", 0.1))
         self.fo_listwise_tau = float(fo.get("listwise_tau", 0.1))
-        self.fo_gate_deadzone = float(fo.get("gate_deadzone", 1e-4))
+        self.fo_gate_deadzone = float(fo.get("gate_deadzone", 5e-4))
         self.fo_null_sign_scale = float(fo.get("null_sign_scale", 0.0))
+        self.fo_borrow_rate_min = float(fo.get("borrow_rate_min", 0.20))
+        self.fo_borrow_rate_max = float(fo.get("borrow_rate_max", 0.95))
         if self.fo_card_loss_weight < 0.0 or self.fo_gate_loss_weight < 0.0:
             raise ValueError("first_order.*_loss_weight 必须 ≥ 0")
         if self.fo_listwise_tau <= 0.0:
@@ -441,6 +443,8 @@ class TransferPolicyController:
             raise ValueError("first_order.gate_deadzone 必须 ≥ 0")
         if self.fo_null_sign_scale < 0.0:
             raise ValueError("first_order.null_sign_scale 必须 ≥ 0")
+        if not 0.0 <= self.fo_borrow_rate_min <= self.fo_borrow_rate_max <= 1.0:
+            raise ValueError("first_order.borrow_rate_min/max 须满足 0≤min≤max≤1")
         self._loo_cursor = 0
         self._rho_probe_cursor = 0
         self._rho_pair_cursor = 0
@@ -894,11 +898,12 @@ def first_order_gate_loss(
     plan: dict,
     utilities: torch.Tensor,
     *,
-    deadzone: float = 1e-4,
-) -> torch.Tensor:
+    deadzone: float = 5e-4,
+) -> tuple[torch.Tensor, float]:
     """按 max_c u 的符号监督 Borrow/Null；死区内跳过。
 
-    p_borrow = σ(−null_logit)；正样本（应借）与负样本对称 BCE。
+    返回 (loss, target)：target∈{0,1}。单样本 BCE 对正负目标对称；
+    跨模块类别不平衡由调用方按正负样本数再平衡。
     """
     null_logit = plan.get("null_logit")
     mask = plan.get("candidate_mask")
@@ -913,11 +918,27 @@ def first_order_gate_loss(
     max_u = float(u[valid].max())
     if abs(max_u) <= float(deadzone):
         raise ValueError("一阶门控落在死区")
-    # borrow_logit = -null_logit；目标 1=借、0=拒
     target = 1.0 if max_u > 0.0 else 0.0
-    return F.binary_cross_entropy_with_logits(
+    loss = F.binary_cross_entropy_with_logits(
         -null_logit, null_logit.new_tensor(target),
     )
+    return loss, target
+
+
+def epoch_borrow_rate(episodes: list[dict]) -> float | None:
+    """模块决策 Borrow/(Borrow+Null)；Empty 不计。"""
+    borrow = 0
+    null = 0
+    for row in episodes:
+        for choice in (row.get("module_choices") or {}).values():
+            if choice == "Borrow":
+                borrow += 1
+            elif choice == "Null":
+                null += 1
+    total = borrow + null
+    if total <= 0:
+        return None
+    return float(borrow) / float(total)
 
 
 def first_order_gate_report(
@@ -976,8 +997,25 @@ def first_order_gate_report(
             "align_cos_selected": None if not plan.get("candidate_align_selected") else float(plan["candidate_align_selected"]),
         }
     rate = None if not agrees else float(sum(1 for row in agrees if row) / len(agrees))
+    # 多数类基线：永远预测 exact U 的多数符号时的一致率；lift=agree−maj。
+    maj = None
+    lift = None
+    if agrees:
+        exact_pos = 0
+        for plan in plans:
+            module = plan["module"]
+            info = modules.get(module) or {}
+            if not info.get("comparable"):
+                continue
+            if float(info["exact_utility"]) > 0.0:
+                exact_pos += 1
+        n = len(agrees)
+        maj = float(max(exact_pos, n - exact_pos) / n)
+        lift = float(rate - maj) if rate is not None else None
     return {
         "sign_agree_rate": rate,
+        "sign_agree_majority": maj,
+        "sign_agree_lift": lift,
         "n_comparable": len(agrees),
         "n_corr_eligible": n_corr,
         "corr_min_cards": min_cards,

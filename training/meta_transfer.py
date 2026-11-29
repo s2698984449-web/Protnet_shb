@@ -2006,20 +2006,61 @@ def _resolve_holdout_null_threshold(null_eval_threshold: float | None) -> float:
     )
 
 
+def _loss_down_ap_down_episode_ids(metrics_path: Path) -> set[str]:
+    """从先验留出 metrics 抽出「精确损失↓且 AP50↓」的 Episode。"""
+    import json
+
+    payload = json.loads(Path(metrics_path).read_text(encoding="utf-8"))
+    chosen = set()
+    for episode_id, row in (payload.get("episodes") or {}).items():
+        utility = row.get("counterfactual_utility")
+        delta = row.get("ap50_delta")
+        if utility is None or delta is None:
+            continue
+        if float(utility) > 1e-8 and float(delta) < -1e-6:
+            chosen.add(str(episode_id))
+    if not chosen:
+        raise ValueError(f"先验 metrics 中没有损失↓AP↓ Episode：{metrics_path}")
+    return chosen
+
+
+def _borrow_named_from_plans(
+    plans: list[dict],
+    *,
+    drop_module: str | None = None,
+    only_module: str | None = None,
+) -> dict:
+    """按消融规则组装注入 named；只保留原 inject 为真的块。"""
+    borrow = {}
+    for plan in plans:
+        if not plan.get("inject"):
+            continue
+        module = plan["module"]
+        if drop_module is not None and module == drop_module:
+            continue
+        if only_module is not None and module != only_module:
+            continue
+        borrow.update(plan["named"])
+    return borrow
+
+
 def run_retrieval_holdout(
     supervised: Path, checkpoint: Path, run_name: str,
     device: str = "cuda", decode_workers: int | None = None,
     *,
     null_eval_threshold: float | None = None,
+    module_ablation: bool = False,
+    ablation_from: Path | None = None,
 ) -> dict:
     """检索式 FOMAML 的留出：同一 Support 上比较无借用与检索借用，再报 Query AP50/AP75。"""
     from training.evaluation import _product_macro
     from data_proc.fomaml_episodes import episode_records
     from training.experience_bank import (
         _cache_directories, attach_first_order_ratio, bank_card_attenuation, gate_borrow_by_support,
-        gamma_runtime_values, holdout_borrow_plan, module_utility_report, module_utility_summary,
-        retrieval_support_adapt, support_packed_grads, task_signature,
+        gamma_runtime_values, holdout_borrow_plan, mean_query_detection_loss, module_utility_report,
+        module_utility_summary, retrieval_support_adapt, support_packed_grads, task_signature,
     )
+    from training.retrieval_memory import MODULES
     from training.theta0 import _usable_phase_views
 
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", run_name):
@@ -2111,9 +2152,24 @@ def run_retrieval_holdout(
             "null_eval_threshold": float(threshold),
             "seed": holdout_seed,
         }
+        ablation_ids = None
+        if module_ablation:
+            if ablation_from is None:
+                raise ValueError("模块消融需要 --ablation-from 指向含 counterfactual_utility 的留出 metrics.json")
+            ablation_ids = _loss_down_ap_down_episode_ids(Path(ablation_from))
+            episodes = [episode for episode in episodes if episode["episode_id"] in ablation_ids]
+            if not episodes:
+                raise ValueError("消融过滤后没有 Episode")
+            result["provenance"]["module_ablation"] = {
+                "enabled": True,
+                "ablation_from": str(Path(ablation_from).resolve()),
+                "episode_ids": sorted(ablation_ids),
+                "variants": ["null", "full"] + [f"leave_out:{m}" for m in MODULES] + [f"only:{m}" for m in MODULES],
+            }
         print(
             f"检索式留出：{len(episodes)} 条 Episode，经验库 {Path(retrieval['experience_bank_dir']).name}，"
-            f"epoch={retrieval['epoch']} hard_null threshold={threshold:.3f} seed={holdout_seed}",
+            f"epoch={retrieval['epoch']} hard_null threshold={threshold:.3f} seed={holdout_seed}"
+            + (" module_ablation=on" if module_ablation else ""),
             flush=True,
         )
 
@@ -2126,6 +2182,15 @@ def run_retrieval_holdout(
             torch.manual_seed(seed)
             if device.type == "cuda":
                 torch.cuda.manual_seed_all(seed)
+
+        def _adapt_score(episode_index: int, episode_row: dict, support_rows, named: dict) -> dict:
+            _seed_episode(episode_index)
+            detector.train()
+            retrieval_support_adapt(detector, support_rows, device, settings, values, named)
+            detector.eval()
+            score = _score_adapted_episode(detector, episode_row, adapter, device, evaluation)
+            _restore(snapshot)
+            return score
 
         null_rows, borrow_rows, k0_rows = [], [], []
         for index, episode in enumerate(episodes, start=1):
@@ -2142,6 +2207,11 @@ def run_retrieval_holdout(
             snapshot = {key: value.detach().cpu().clone() for key, value in detector.state_dict().items()}
             values, _hits = alpha.current()
             # K=0：完全不适应
+            _support_all, query_all = episode_records(adapter, episode)
+            query_records = _usable_phase_views(
+                detector, query_all, device, settings["ignore_iou"], settings["views_per_group"],
+                settings.get("fallback_views_per_group"),
+            )
             _seed_episode(index)
             detector.eval()
             k0_score = _score_adapted_episode(detector, episode, adapter, device, evaluation)
@@ -2150,15 +2220,13 @@ def run_retrieval_holdout(
             detector.train()
             retrieval_support_adapt(detector, support, device, settings, values, {})
             detector.eval()
+            # 精确反事实：同一 Query 上记检测对齐损失，再评 AP。
+            _seed_episode(index)
+            query_loss_null = float(mean_query_detection_loss(detector, query_records, device, settings))
             null_score = _score_adapted_episode(detector, episode, adapter, device, evaluation)
             _restore(snapshot)
             # 共享 θ 上的 Support / Query 梯度，用于门控与一阶贡献比 R
             support_grads = support_packed_grads(detector, support, device, settings, bank["layouts"])
-            _support_all, query_all = episode_records(adapter, episode)
-            query_records = _usable_phase_views(
-                detector, query_all, device, settings["ignore_iou"], settings["views_per_group"],
-                settings.get("fallback_views_per_group"),
-            )
             query_grads = support_packed_grads(detector, query_records, device, settings, bank["layouts"])
             _restore(snapshot)
             # B：检索借用
@@ -2180,14 +2248,20 @@ def run_retrieval_holdout(
             detector.train()
             retrieval_support_adapt(detector, support, device, settings, values, borrow)
             detector.eval()
+            _seed_episode(index)
+            query_loss_borrow = float(mean_query_detection_loss(detector, query_records, device, settings))
             borrow_score = _score_adapted_episode(detector, episode, adapter, device, evaluation)
             _restore(snapshot)
+            utility_exact = float(query_loss_null - query_loss_borrow)
             row = {
                 "episode_id": episode["episode_id"],
                 "family_id": episode["family_id"],
                 "k0": k0_score,
                 "null": null_score,
                 "borrow": borrow_score,
+                "query_loss_null": query_loss_null,
+                "query_loss_borrow": query_loss_borrow,
+                "counterfactual_utility": utility_exact,
                 "ap50_delta": borrow_score["ap50"] - null_score["ap50"],
                 "ap75_delta": (
                     None if borrow_score.get("ap75") is None or null_score.get("ap75") is None
@@ -2211,13 +2285,66 @@ def run_retrieval_holdout(
                 ratio = info["first_order_ratio"]
                 ratio_parts.append(f"{name}=na" if ratio is None else f"{name}={ratio:.3g}")
             ratio_text = " ".join(ratio_parts)
-            print(
-                f"留出 {index}/{len(episodes)} {episode['episode_id']} "
-                f"k0={k0_score['ap50']:.4f} k1={null_score['ap50']:.4f} "
-                f"borrow={borrow_score['ap50']:.4f} delta={row['ap50_delta']:+.4f} "
-                f"inject={sum(int(plan['inject']) for plan in plans)}/{len(plans)} R[{ratio_text}]",
-                flush=True,
-            )
+            if module_ablation:
+                ablations = {
+                    "null": {
+                        "ap50": float(null_score["ap50"]),
+                        "ap75": null_score.get("ap75"),
+                        "normal_fp_per_image": null_score.get("normal_fp_per_image"),
+                        "ap50_delta": 0.0,
+                    },
+                    "full": {
+                        "ap50": float(borrow_score["ap50"]),
+                        "ap75": borrow_score.get("ap75"),
+                        "normal_fp_per_image": borrow_score.get("normal_fp_per_image"),
+                        "ap50_delta": float(row["ap50_delta"]),
+                    },
+                }
+                for module in MODULES:
+                    leave = _adapt_score(
+                        index, episode, support, _borrow_named_from_plans(plans, drop_module=module),
+                    )
+                    only = _adapt_score(
+                        index, episode, support, _borrow_named_from_plans(plans, only_module=module),
+                    )
+                    ablations[f"leave_out:{module}"] = {
+                        "ap50": float(leave["ap50"]),
+                        "ap75": leave.get("ap75"),
+                        "normal_fp_per_image": leave.get("normal_fp_per_image"),
+                        "ap50_delta": float(leave["ap50"]) - float(null_score["ap50"]),
+                        "vs_full": float(leave["ap50"]) - float(borrow_score["ap50"]),
+                    }
+                    ablations[f"only:{module}"] = {
+                        "ap50": float(only["ap50"]),
+                        "ap75": only.get("ap75"),
+                        "normal_fp_per_image": only.get("normal_fp_per_image"),
+                        "ap50_delta": float(only["ap50"]) - float(null_score["ap50"]),
+                        "vs_full": float(only["ap50"]) - float(borrow_score["ap50"]),
+                    }
+                row["module_ablation"] = ablations
+                leave_txt = " ".join(
+                    f"{module}:{ablations[f'leave_out:{module}']['vs_full']:+.3f}"
+                    for module in MODULES
+                )
+                only_txt = " ".join(
+                    f"{module}:{ablations[f'only:{module}']['ap50_delta']:+.3f}"
+                    for module in MODULES
+                )
+                print(
+                    f"消融 {index}/{len(episodes)} {episode['episode_id']} "
+                    f"full={row['ap50_delta']:+.4f} U={utility_exact:+.4f} "
+                    f"leave_vs_full[{leave_txt}] only_vs_null[{only_txt}]",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"留出 {index}/{len(episodes)} {episode['episode_id']} "
+                    f"k0={k0_score['ap50']:.4f} k1={null_score['ap50']:.4f} "
+                    f"borrow={borrow_score['ap50']:.4f} delta={row['ap50_delta']:+.4f} "
+                    f"U={utility_exact:+.4f} "
+                    f"inject={sum(int(plan['inject']) for plan in plans)}/{len(plans)} R[{ratio_text}]",
+                    flush=True,
+                )
             _write_report(path, result)
 
         def _macro(rows):
@@ -2286,6 +2413,28 @@ def run_retrieval_holdout(
             for eid in result["episodes"]
             if result["episodes"][eid].get("ap75_delta") is not None
         ]
+        utilities = [
+            float(result["episodes"][eid]["counterfactual_utility"])
+            for eid in result["episodes"]
+            if result["episodes"][eid].get("counterfactual_utility") is not None
+        ]
+        loss_ap_cells = {"loss_down_ap_down": 0, "loss_down_ap_up": 0, "loss_up_ap_down": 0, "loss_up_ap_up": 0, "tied": 0}
+        eps_u = 1e-8
+        for eid in result["episodes"]:
+            ep = result["episodes"][eid]
+            if ep.get("counterfactual_utility") is None:
+                continue
+            u = float(ep["counterfactual_utility"])
+            d = float(ep["ap50_delta"])
+            if abs(u) <= eps_u or abs(d) <= 1e-6:
+                loss_ap_cells["tied"] += 1
+                continue
+            # U=L_null-L_borrow>0 ⇒ 损失变好（Borrow 更低）
+            key = (
+                ("loss_down_" if u > 0 else "loss_up_")
+                + ("ap_up" if d > 0 else "ap_down")
+            )
+            loss_ap_cells[key] += 1
         result["summary"] = {
             "k0": k0_summary,
             "null": null_summary,
@@ -2307,6 +2456,9 @@ def run_retrieval_holdout(
                 else float(borrow_summary["product_macro"]["ap75"]) - float(null_summary["product_macro"]["ap75"])
             ),
             "ap75_episode_mean_delta": None if not ap75_deltas else float(sum(ap75_deltas) / len(ap75_deltas)),
+            "counterfactual_utility_episode_mean": None if not utilities else float(sum(utilities) / len(utilities)),
+            "counterfactual_utility_positive_episodes": sum(u > 0 for u in utilities),
+            "loss_ap_quadrants": loss_ap_cells,
             "episodes": len(episodes),
             "module_utility": module_utility_summary(result["episodes"]),
             "attenuation": {
@@ -2315,6 +2467,31 @@ def run_retrieval_holdout(
                 "first_order": _ratio_summary(result["episodes"]),
             },
         }
+        if module_ablation:
+            ablation_summary = {}
+            for module in MODULES:
+                leave_vs_full, only_vs_null = [], []
+                for ep in result["episodes"].values():
+                    abl = ep.get("module_ablation") or {}
+                    leave = abl.get(f"leave_out:{module}")
+                    only = abl.get(f"only:{module}")
+                    if leave is not None and leave.get("vs_full") is not None:
+                        leave_vs_full.append(float(leave["vs_full"]))
+                    if only is not None and only.get("ap50_delta") is not None:
+                        only_vs_null.append(float(only["ap50_delta"]))
+                ablation_summary[module] = {
+                    "leave_out_vs_full_mean": (
+                        None if not leave_vs_full else float(sum(leave_vs_full) / len(leave_vs_full))
+                    ),
+                    "leave_out_harmful_count": sum(v > 1e-6 for v in leave_vs_full),
+                    "leave_out_helpful_count": sum(v < -1e-6 for v in leave_vs_full),
+                    "only_vs_null_mean": (
+                        None if not only_vs_null else float(sum(only_vs_null) / len(only_vs_null))
+                    ),
+                    "only_positive_count": sum(v > 1e-6 for v in only_vs_null),
+                    "only_negative_count": sum(v < -1e-6 for v in only_vs_null),
+                }
+            result["summary"]["module_ablation"] = ablation_summary
         result["elapsed_seconds"] = perf_counter() - start
         if device.type == "cuda":
             result["peak_cuda_allocated_mib"] = torch.cuda.max_memory_allocated(device) / 2**20
@@ -2337,6 +2514,15 @@ def run_retrieval_holdout(
             f"{ap75_text}",
             flush=True,
         )
+        if module_ablation:
+            parts = []
+            for module, info in result["summary"]["module_ablation"].items():
+                leave_mean = info["leave_out_vs_full_mean"]
+                only_mean = info["only_vs_null_mean"]
+                leave_txt = "na" if leave_mean is None else f"{leave_mean:+.4f}"
+                only_txt = "na" if only_mean is None else f"{only_mean:+.4f}"
+                parts.append(f"{module}:leave={leave_txt}/only={only_txt}")
+            print("模块消融汇总 " + " ".join(parts), flush=True)
     return result
 
 
@@ -2345,6 +2531,8 @@ def run_holdout(
     device: str = "cuda", decode_workers: int | None = None,
     *,
     null_eval_threshold: float | None = None,
+    module_ablation: bool = False,
+    ablation_from: Path | None = None,
 ) -> dict:
     fomaml = Path(fomaml)
     query_best = fomaml.parent / "query_best.pt" if fomaml.name == "last.pt" else fomaml
@@ -2354,6 +2542,8 @@ def run_holdout(
             return run_retrieval_holdout(
                 supervised, query_best, run_name, device, decode_workers,
                 null_eval_threshold=null_eval_threshold,
+                module_ablation=module_ablation,
+                ablation_from=ablation_from,
             )
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", run_name):
         raise ValueError("run-name 只能使用字母、数字、连字符和下划线")

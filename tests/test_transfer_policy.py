@@ -285,6 +285,9 @@ class TransferPolicyTest(unittest.TestCase):
         self.assertTrue(controller.policy.fo_supervises("Backbone"))
         self.assertFalse(controller.policy.fo_supervises("Where"))
         self.assertEqual(int(controller.policy.fo_corr_min_cards), 3)
+        self.assertAlmostEqual(float(controller.policy.fo_gate_deadzone), 0.0005, places=5)
+        self.assertAlmostEqual(float(controller.policy.fo_borrow_rate_min), 0.20, places=5)
+        self.assertAlmostEqual(float(controller.policy.fo_borrow_rate_max), 0.95, places=5)
         self.assertAlmostEqual(float(controller.policy.fo_null_sign_scale), 0.0, places=5)
         self.assertEqual(int(controller.policy.policy.align_dim), ALIGN_FEATURE_DIM)
         self.assertFalse(controller.policy.ap_utility_enabled)
@@ -312,6 +315,8 @@ class TransferPolicyTest(unittest.TestCase):
         self.assertTrue(torch.all(null_in.weight[:, null_old:] == 0).item())
 
     def test_first_order_listwise_and_gate_losses(self):
+        from training.transfer_policy import epoch_borrow_rate
+
         logits = torch.tensor([0.0, 0.0, 0.0, 0.0], requires_grad=True)
         null_logit = torch.tensor(0.0, requires_grad=True)
         mask = torch.tensor([True, True, False, False])
@@ -320,10 +325,19 @@ class TransferPolicyTest(unittest.TestCase):
         card_loss = first_order_card_listwise_loss(plan, utilities, tau=0.1)
         card_loss.backward(retain_graph=True)
         self.assertLess(float(logits.grad[0]), float(logits.grad[1]))
-        gate_loss = first_order_gate_loss(plan, utilities, deadzone=1e-4)
+        gate_loss, target = first_order_gate_loss(plan, utilities, deadzone=1e-4)
+        self.assertAlmostEqual(float(target), 1.0, places=5)
         gate_loss.backward()
         # max_u>0 → 目标 borrow → −null_logit 升高 → null_logit 梯度为正被压低
         self.assertGreater(float(null_logit.grad), 0.0)
+        # 死区
+        with self.assertRaises(ValueError):
+            first_order_gate_loss(plan, torch.tensor([1e-5, 0.0, 0.0, 0.0]), deadzone=1e-4)
+        rate = epoch_borrow_rate([
+            {"module_choices": {"Backbone": "Borrow", "Where": "Null"}},
+            {"module_choices": {"Backbone": "Borrow", "Where": "Empty"}},
+        ])
+        self.assertAlmostEqual(float(rate), 2.0 / 3.0, places=5)
 
     def test_first_order_gate_report_sign_and_corr(self):
         # K=2：默认 corr_min_cards=3 → 不记 corr，避免 ±1 假信号
@@ -360,6 +374,8 @@ class TransferPolicyTest(unittest.TestCase):
         report = first_order_gate_report([plan], {"Backbone": 0.2}, corr_min_cards=3)
         self.assertEqual(report["n_comparable"], 1)
         self.assertAlmostEqual(float(report["sign_agree_rate"]), 1.0, places=5)
+        self.assertAlmostEqual(float(report["sign_agree_majority"]), 1.0, places=5)
+        self.assertAlmostEqual(float(report["sign_agree_lift"]), 0.0, places=5)
         self.assertIsNotNone(report["modules"]["Backbone"]["corr_cos_u"])
         self.assertGreater(float(report["modules"]["Backbone"]["corr_cos_u"]), 0.9)
 

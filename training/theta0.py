@@ -1503,6 +1503,8 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                             )
                         fo = step.get("fo_gate") or {}
                         fo_rate = fo.get("sign_agree_rate")
+                        fo_maj = fo.get("sign_agree_majority")
+                        fo_lift = fo.get("sign_agree_lift")
                         fo_n = int(fo.get("n_comparable") or 0)
                         fo_corr = []
                         for name, row in (fo.get("modules") or {}).items():
@@ -1510,7 +1512,9 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                             if corr is not None:
                                 fo_corr.append(f"{name}:{float(corr):+.2f}")
                         fo_txt = (
-                            f"agree={'-' if fo_rate is None else f'{float(fo_rate):.2f}'}@{fo_n}"
+                            f"agree={'-' if fo_rate is None else f'{float(fo_rate):.2f}'}@"
+                            f"{fo_n}/maj={'-' if fo_maj is None else f'{float(fo_maj):.2f}'}"
+                            f"/lift={'-' if fo_lift is None else f'{float(fo_lift):+.2f}'}"
                             f" corr_cos[{','.join(fo_corr) or '-'}]"
                         )
                         print(
@@ -1528,6 +1532,12 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                 raise RuntimeError(f"第 {epoch} 轮没有完成 FOMAML 外更新")
             epoch_loss = mean(row["query_detection_loss"] for row in current["episodes"])
             current["query_detection_mean"] = epoch_loss
+            borrow_rate = None
+            if gamma_controller is not None:
+                from training.transfer_policy import epoch_borrow_rate
+
+                borrow_rate = epoch_borrow_rate(current["episodes"])
+                current["borrow_rate"] = borrow_rate
             result["history"].append(current)
             improved = best_loss is None or epoch_loss < best_loss - min_delta
             if improved:
@@ -1550,10 +1560,34 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
             else:
                 stall += 1
             _save_metrics(metrics_path, result)
+            borrow_txt = "-" if borrow_rate is None else f"{float(borrow_rate):.3f}"
             print(
-                f"FOMAML epoch={epoch} mean_query={epoch_loss:.6f} best={best_loss:.6f} stall={stall}",
+                f"FOMAML epoch={epoch} mean_query={epoch_loss:.6f} best={best_loss:.6f} "
+                f"stall={stall} borrow_rate={borrow_txt}",
                 flush=True,
             )
+            if (
+                gamma_controller is not None
+                and borrow_rate is not None
+                and (
+                    float(borrow_rate) < float(gamma_controller.policy.fo_borrow_rate_min)
+                    or float(borrow_rate) > float(gamma_controller.policy.fo_borrow_rate_max)
+                )
+            ):
+                result["early_stopped"] = True
+                result["early_stop_reason"] = (
+                    f"borrow_rate={float(borrow_rate):.3f} "
+                    f"outside [{gamma_controller.policy.fo_borrow_rate_min:.2f},"
+                    f"{gamma_controller.policy.fo_borrow_rate_max:.2f}]"
+                )
+                stopped_epoch = epoch
+                print(
+                    f"FOMAML Borrow 率早停于第 {epoch} 轮：{result['early_stop_reason']}，"
+                    f"恢复第 {best_epoch} 轮权重",
+                    flush=True,
+                )
+                write_resume(epoch, len(order), False, status="finalize")
+                break
             if val_tracker is not None:
                 ap50, query_loss, eval_seconds = borrow_off_ap50(
                     detector, val_episodes, adapter, device, meta, int(provenance["seed"]),

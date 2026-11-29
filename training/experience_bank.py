@@ -2180,6 +2180,7 @@ def apply_counterfactual_policy(
     fo_card_loss = None
     fo_gate_loss = None
     if bool(getattr(policy, "fo_enabled", False)) and bool(getattr(policy, "fo_supervise", False)):
+        gate_items: list[tuple[torch.Tensor, float]] = []
         for plan in plans:
             if not policy.fo_supervises(plan["module"]):
                 continue
@@ -2196,14 +2197,24 @@ def apply_counterfactual_policy(
             except ValueError:
                 pass
             try:
-                gate_term = first_order_gate_loss(
+                gate_term, gate_target = first_order_gate_loss(
                     plan, utilities, deadzone=float(policy.fo_gate_deadzone),
                 )
-                gate_term = float(policy.fo_gate_loss_weight) * gate_term
-                fo_gate_loss = gate_term if fo_gate_loss is None else fo_gate_loss + gate_term
-                loss = gate_term if loss is None else loss + gate_term
+                gate_items.append((gate_term, float(gate_target)))
             except ValueError:
                 pass
+        if gate_items:
+            n_pos = sum(1 for _, target in gate_items if target > 0.5)
+            n_neg = len(gate_items) - n_pos
+            for gate_term, gate_target in gate_items:
+                if n_pos > 0 and n_neg > 0:
+                    # 正负类总权重各 0.5，避免多数类（常为应借）主导
+                    weight = (0.5 / float(n_pos)) if gate_target > 0.5 else (0.5 / float(n_neg))
+                else:
+                    weight = 1.0 / float(len(gate_items))
+                weighted = float(policy.fo_gate_loss_weight) * float(weight) * len(gate_items) * gate_term
+                fo_gate_loss = weighted if fo_gate_loss is None else fo_gate_loss + weighted
+                loss = weighted if loss is None else loss + weighted
     if fo_gate is None and any(plan.get("fo_card_utilities") is not None for plan in plans):
         fo_gate = first_order_gate_report(
             plans, module_utilities,

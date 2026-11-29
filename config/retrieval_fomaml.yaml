@@ -54,11 +54,16 @@ first_order:
   # corr(cos,u) 仅当有效卡数 ≥ 该值才记，避免 K=2 时 Pearson 退化成 ±1。
   corr_min_cards: 3
   card_loss_weight: 0.1
+  # 留出闸门：有害族上 −query_dot 全为正，不宜加 gate；保持 0.1。
   gate_loss_weight: 0.1
   listwise_tau: 0.1
-  gate_deadzone: 0.0001
+  # |max_u|≤该值跳过；BB/Roi |Û| 中位约 1e-3，避免噪声符号。
+  gate_deadzone: 0.0005
   # supervise=true 时乘到 null_sign_*_weight 上；0=关掉符号边际。
   null_sign_scale: 0.0
+  # 每轮 Borrow 率（模块决策 Borrow/(Borrow+Null)）越界则早停。
+  borrow_rate_min: 0.20
+  borrow_rate_max: 0.95
 ap_utility:
   # 默认隔离：不进主决策损失；every_n=0 关闭训练步。符号一致率留给 Meta-Val/诊断。
   enabled: false

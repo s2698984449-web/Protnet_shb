@@ -75,6 +75,14 @@ def main() -> None:
         "--null-eval-threshold", type=float, default=None,
         help="硬门控 P_Null 阈值；省略时读 retrieval_fomaml.yaml（默认 0.5）",
     )
+    holdout.add_argument(
+        "--module-ablation", action="store_true",
+        help="对选中 Episode 做模块 Leave-One-Out / Only-One 消融（主看 ΔAP）",
+    )
+    holdout.add_argument(
+        "--ablation-from", type=Path, default=None,
+        help="先验留出 metrics.json；若提供则只消融其中「损失↓且 AP↓」的 Episode",
+    )
 
     rpn = commands.add_parser("diagnose-rpn", help="诊断 RPN 各阶段覆盖")
     rpn.add_argument("--checkpoint", type=Path, required=True)
@@ -127,6 +135,8 @@ def main() -> None:
         run_holdout(
             args.supervised, args.fomaml, args.run_name, args.device, args.decode_workers,
             null_eval_threshold=args.null_eval_threshold,
+            module_ablation=bool(args.module_ablation),
+            ablation_from=args.ablation_from,
         )
     elif args.command == "diagnose-rpn":
         diagnose_rpn(args.checkpoint, args.samples, args.output)
