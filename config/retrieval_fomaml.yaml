@@ -34,8 +34,8 @@ module_loo:
   # 卡片：保留单卡相对 Null；≥2 张时再做轻量配对排序。
   card_probe: true
   card_pairwise: true
-  # 每步 ρ/卡二选一，显著缩短 outer 中的反事实适配。
-  probe_alternate: true
+  # v5.5：每步同时探 ρ 与卡（约 +25% 时间），选卡信号翻倍；卡探针效用回写卡片 utility。
+  probe_alternate: false
   # Null 符号边际：U≤0 推过 +margin（拒借权重大），U>0 推过 −margin。
   null_sign_refuse_weight: 2.0
   null_sign_accept_weight: 1.0
@@ -54,8 +54,9 @@ first_order:
   # corr(cos,u) 仅当有效卡数 ≥ 该值才记，避免 K=2 时 Pearson 退化成 ±1。
   corr_min_cards: 3
   card_loss_weight: 0.1
-  # 留出闸门：有害族上 −query_dot 全为正，不宜加 gate；保持 0.1。
+  # 稠密一阶门控只作辅助，且仅作用于 gate_loss_modules（全损失一阶几乎恒「应借」）。
   gate_loss_weight: 0.1
+  gate_loss_modules: [Backbone]
   listwise_tau: 0.1
   # |max_u|≤该值跳过；BB/Roi |Û| 中位约 1e-3，避免噪声符号。
   gate_deadzone: 0.0005
@@ -67,8 +68,15 @@ first_order:
   # v5.4：Backbone 全损失一阶常「损失↓AP↓」；改用更贴近 AP 的分项作标签。
   label_parts:
     Backbone: [ranking, hard_negative, localization]
-  # 注入前：上述模块若分项一阶 U≤deadzone 则拒借（训练/留出共用）。
-  inject_parts_gate: true
+  # 注入前分项一阶否决：只读 Support 梯度（v5.4 读 Query 属留出泄漏，已废）；默认关，交给 ψ 学。
+  inject_parts_gate: false
+# v5.5 主门控监督：本步 LOO/Add-One 精确效用的符号直接训练 null_logit。
+# label_parts 中的模块用分项损失算同一反事实差；跨步按模块正负频次再平衡。
+exact_gate:
+  enabled: true
+  loss_weight: 1.0
+  deadzone: 0.0001
+  max_class_weight: 4.0
 ap_utility:
   # 默认隔离：不进主决策损失；every_n=0 关闭训练步。符号一致率留给 Meta-Val/诊断。
   enabled: false

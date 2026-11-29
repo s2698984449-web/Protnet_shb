@@ -1,11 +1,10 @@
-"""条件化模块知识迁移 v5.4：v5.3 + Backbone 分项一阶标签与注入否决。
+"""条件化模块知识迁移 v5.5。
 
 相似度只负责召回；MLP 选卡、硬门控 z、强度 ρ。
 动作 a_m=(z_m, c_m, ρ_m)：z_m=0 时注入严格为 0。
-ψ 默认可读 Support 对齐特征（非硬规则）；稠密一阶 Query 标签默认只日志。
-精确 LOO/Add-One 仍可作稀疏校准；AP 效用与损失效用分账。
-v5.4：对易损失↓AP↓ 的模块（默认 Backbone）用 ranking/hard_neg/loc 分项梯度
-作门控标签，并可在注入前用同一分项 U 否决「全损失说借、定位排序说伤」的块。
+门控以精确 LOO/Add-One 效用为主监督（label_parts 模块用分项损失）；
+稠密一阶门控只对 gate_loss_modules 作辅助。选卡只由卡探针与一阶 listwise 学，
+幅度项不再经 ‖mix‖ 推卡权重。注入决策只能读 Support，不能读 Query。
 """
 
 from __future__ import annotations
@@ -19,9 +18,11 @@ import torch.nn.functional as F
 from training.retrieval_memory import MODULES, load_retrieval_config
 
 _EPS = 1e-12
-POLICY_KIND = "conditional_transfer_v54"
-# 留出可加载 v53 决策权重；新训写 v54。
-COMPATIBLE_POLICY_KINDS = frozenset({"conditional_transfer_v53", "conditional_transfer_v54"})
+POLICY_KIND = "conditional_transfer_v55"
+# 网络结构自 v53 未变：留出可加载旧决策权重；新训写 v55。
+COMPATIBLE_POLICY_KINDS = frozenset({
+    "conditional_transfer_v53", "conditional_transfer_v54", "conditional_transfer_v55",
+})
 UTILITY_FEATURE_DIM = 4  # mean, std, log1p(count), neg_rate
 # cos(g,d), ⟨g,d⟩/‖g‖, ‖d_⊥‖/‖d‖, log‖d‖, log‖g‖
 ALIGN_FEATURE_DIM = 5
@@ -469,7 +470,26 @@ class TransferPolicyController:
             if unknown_parts:
                 raise ValueError(f"first_order.label_parts[{name}] 含未知分项：{sorted(unknown_parts)}")
             self.fo_label_parts[name] = cleaned
-        self.fo_inject_parts_gate = bool(fo.get("inject_parts_gate", bool(self.fo_label_parts)))
+        # 注入否决只能用 Support 分项梯度（留出不可读 Query）；训练与留出同一路径。
+        self.fo_inject_parts_gate = bool(fo.get("inject_parts_gate", False))
+        raw_gate_modules = fo.get("gate_loss_modules")
+        if raw_gate_modules is None:
+            raw_gate_modules = sorted(self.fo_label_parts)
+        self.fo_gate_loss_modules = {str(name) for name in raw_gate_modules}
+        unknown_gate = self.fo_gate_loss_modules - set(MODULES)
+        if unknown_gate:
+            raise ValueError(f"first_order.gate_loss_modules 含未知模块：{sorted(unknown_gate)}")
+        exact = config.get("exact_gate") or {}
+        # 精确 LOO/Add-One 效用直接监督 null_logit；跨步按模块正负频次再平衡。
+        self.exact_gate_enabled = bool(exact.get("enabled", True))
+        self.exact_gate_loss_weight = float(exact.get("loss_weight", 1.0))
+        self.exact_gate_deadzone = float(exact.get("deadzone", 1e-4))
+        self.exact_gate_max_class_weight = float(exact.get("max_class_weight", 4.0))
+        if self.exact_gate_loss_weight < 0.0 or self.exact_gate_deadzone < 0.0:
+            raise ValueError("exact_gate.loss_weight/deadzone 必须 ≥ 0")
+        if self.exact_gate_max_class_weight < 1.0:
+            raise ValueError("exact_gate.max_class_weight 必须 ≥ 1")
+        self._exact_gate_counts = {module: [0, 0] for module in MODULES}
         self._loo_cursor = 0
         self._rho_probe_cursor = 0
         self._rho_pair_cursor = 0
@@ -497,9 +517,27 @@ class TransferPolicyController:
         return bool(self.fo_enabled) and bool(self.fo_supervise) and module in self.fo_supervise_modules
 
     def fo_parts_for(self, module: str) -> tuple[str, ...] | None:
-        """该模块稠密标签/注入否决用的损失分项；None 表示全损失。"""
+        """该模块稠密标签、精确门控标签与注入否决用的损失分项；None 表示全损失。"""
         parts = self.fo_label_parts.get(module)
         return None if not parts else tuple(parts)
+
+    def exact_gate_class_weights(self, module: str) -> tuple[float, float]:
+        """按该模块累计正负标签数给 (w_pos, w_neg)，Laplace 平滑并截断。"""
+        pos, neg = self._exact_gate_counts.get(module, [0, 0])
+        pos_s = float(pos) + 1.0
+        neg_s = float(neg) + 1.0
+        total = pos_s + neg_s
+        cap = float(self.exact_gate_max_class_weight)
+        w_pos = min(cap, max(1.0 / cap, total / (2.0 * pos_s)))
+        w_neg = min(cap, max(1.0 / cap, total / (2.0 * neg_s)))
+        return w_pos, w_neg
+
+    def record_exact_gate_label(self, module: str, target: float) -> None:
+        counts = self._exact_gate_counts.setdefault(module, [0, 0])
+        if float(target) > 0.5:
+            counts[0] += 1
+        else:
+            counts[1] += 1
 
     def next_loo_modules(self) -> list[str]:
         """轮换抽出本步要做 Leave-One-Out 的模块。"""
@@ -586,6 +624,7 @@ class TransferPolicyController:
             "rho_pair_cursor": int(self._rho_pair_cursor),
             "card_probe_cursor": int(self._card_probe_cursor),
             "card_pair_cursor": int(self._card_pair_cursor),
+            "exact_gate_counts": {module: list(value) for module, value in self._exact_gate_counts.items()},
             "kind": POLICY_KIND,
         }
 
@@ -615,6 +654,9 @@ class TransferPolicyController:
             self._card_probe_cursor = int(payload["card_probe_cursor"])
         if "card_pair_cursor" in payload:
             self._card_pair_cursor = int(payload["card_pair_cursor"])
+        for module, value in (payload.get("exact_gate_counts") or {}).items():
+            if module in self._exact_gate_counts and len(value) == 2:
+                self._exact_gate_counts[module] = [int(value[0]), int(value[1])]
 
     def effective_rho(self, raw: torch.Tensor, module: str) -> torch.Tensor:
         del module
@@ -755,9 +797,8 @@ def counterfactual_policy_loss(
 ) -> torch.Tensor:
     """按模块条件贡献 U_m 更新选卡/z/ρ；不得把整任务 U 广播到所有模块。
 
-    幅度项 = z_ste · ρ · step · ||mix||。
-    z=0 时前向为 0，反向仍经 STE 到 null_logit，并经 mix 到 card logits，
-    从而支持 add-one 效用下的重新开启。
+    幅度项 = z_ste · ρ · step · ||mix||（mix 停梯度：选卡只由卡探针与一阶 listwise 学）。
+    z=0 时前向为 0，反向仍经 STE 到 null_logit，支持 add-one 效用下的重新开启。
     另加 null_logit 符号边际项，避免留出卡在阈值下沿。
     """
     total = None
@@ -773,12 +814,13 @@ def counterfactual_policy_loss(
         mix = plan.get("vector")
         if not torch.is_tensor(gate) or not torch.is_tensor(rho) or not torch.is_tensor(mix):
             continue
-        if not (bool(gate.requires_grad) or bool(rho.requires_grad) or bool(mix.requires_grad)):
+        if not (bool(gate.requires_grad) or bool(rho.requires_grad)):
             continue
         step = float(plan.get("support_step_l2") or 1.0)
         if step <= 0.0:
             continue
-        amplitude = gate * rho * step * torch.linalg.vector_norm(mix.float().reshape(-1))
+        # ‖mix‖ 只奖励权重集中、与选对卡无关：不让幅度项经它推卡 logits。
+        amplitude = gate * rho * step * torch.linalg.vector_norm(mix.detach().float().reshape(-1))
         weighted = (-utility) * amplitude
         try:
             weighted = weighted + null_sign_policy_loss(
@@ -954,6 +996,27 @@ def first_order_gate_loss(
     loss = F.binary_cross_entropy_with_logits(
         -null_logit, null_logit.new_tensor(target),
     )
+    return loss, target
+
+
+def exact_gate_loss(
+    plan: dict,
+    utility: float,
+    *,
+    deadzone: float,
+    pos_weight: float = 1.0,
+    neg_weight: float = 1.0,
+) -> tuple[torch.Tensor, float]:
+    """精确模块效用的符号直接监督 Borrow/Null：U>dz→借，U<−dz→拒；死区内跳过。"""
+    null_logit = plan.get("null_logit")
+    if not torch.is_tensor(null_logit) or not bool(null_logit.requires_grad):
+        raise ValueError("精确门控监督需要可微的 null_logit")
+    value = float(utility)
+    if abs(value) <= float(deadzone):
+        raise ValueError("精确门控落在死区")
+    target = 1.0 if value > 0.0 else 0.0
+    weight = float(pos_weight) if target > 0.5 else float(neg_weight)
+    loss = weight * F.binary_cross_entropy_with_logits(-null_logit, null_logit.new_tensor(target))
     return loss, target
 
 

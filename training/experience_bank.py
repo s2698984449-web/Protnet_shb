@@ -12,7 +12,7 @@ import json
 import os
 import random
 from collections import OrderedDict
-from math import ceil, log
+from math import ceil, log, tanh
 from time import perf_counter
 
 import numpy as np
@@ -602,6 +602,144 @@ def update_module_contributions(bank: dict, module_utilities: dict[str, float], 
                     u_m = float(module_utilities[module])
                     prev = float(bucket.get("ema") or 0.0)
                     bucket["ema"] = u_m if bucket["count"] == 1 else 0.9 * prev + 0.1 * u_m
+
+
+CARD_CREDIT_MIN_WEIGHT = 0.6
+
+
+def _card_utility_rows(bank: dict, module: str, meta: dict) -> list[dict]:
+    """候选 (cluster, groups) 对应的卡片 utility 字典（就地更新即同步缓存与索引）。"""
+    rows = []
+    cluster_id = int(meta.get("cluster_id", -1))
+    memory = bank.get("cards_memory") or {}
+    index = bank.get("card_index") or {}
+    for group in meta.get("groups") or []:
+        key = (module, cluster_id, int(group))
+        holder = memory.get(key)
+        if holder is None:
+            holder = index.get(_card_key(module, cluster_id, int(group)))
+        if holder is None:
+            continue
+        stats = holder.get("utility")
+        if not isinstance(stats, dict):
+            stats = _empty_utility()
+            holder["utility"] = stats
+        rows.append(stats)
+        cache = bank.get("_cache")
+        cached = None if cache is None else cache.get(_card_key(module, cluster_id, int(group)))
+        if cached is not None and cached.get("utility") is not stats:
+            cached["utility"] = stats
+    return rows
+
+
+def _scaled_card_signal(bank: dict, module: str, utility: float) -> float:
+    """效用量级随模块差两个数量级：按模块 |U| 的 EMA 归一并 tanh 截断到 (−1,1)。"""
+    scales = bank.setdefault("_card_utility_scale", {})
+    magnitude = abs(float(utility))
+    prev = scales.get(module)
+    scale = magnitude if prev is None else 0.95 * float(prev) + 0.05 * magnitude
+    scales[module] = scale
+    return tanh(float(utility) / max(scale, 1e-8))
+
+
+def credit_card_utilities(
+    bank: dict,
+    plans: list[dict],
+    gate_utilities: dict[str, float] | None,
+    card_probe: dict | None,
+) -> int:
+    """把同任务反事实效用记到被测卡片上，供后续检索的 utility 特征读取。
+
+    卡探针是单卡相对「无该模块」的效用，直接记；模块 LOO/Add-One 只在混合权重集中到
+    单个候选（≥ CARD_CREDIT_MIN_WEIGHT）时记给该候选，避免把多卡混合的 U_m 摊给每张卡。
+    """
+    by_module = {plan["module"]: plan for plan in plans}
+    credited = 0
+
+    def _credit(module: str, index: int, utility: float) -> None:
+        nonlocal credited
+        plan = by_module.get(module)
+        metas = list((plan or {}).get("candidate_meta") or [])
+        if not 0 <= int(index) < len(metas):
+            return
+        signal = _scaled_card_signal(bank, module, utility)
+        for stats in _card_utility_rows(bank, module, metas[int(index)]):
+            _accumulate_utility(stats, signal)
+            credited += 1
+
+    if card_probe and card_probe.get("module") in by_module:
+        module = card_probe["module"]
+        if card_probe.get("pairwise"):
+            _credit(module, int(card_probe["index_a"]), float(card_probe["utility_a"]))
+            _credit(module, int(card_probe["index_b"]), float(card_probe["utility_b"]))
+        elif card_probe.get("index") is not None:
+            _credit(module, int(card_probe["index"]), float(card_probe["utility"]))
+    for module, value in (gate_utilities or {}).items():
+        plan = by_module.get(module)
+        if plan is None:
+            continue
+        weights = list(plan.get("card_weight_list") or [])
+        if not weights:
+            continue
+        top = max(range(len(weights)), key=lambda offset: weights[offset])
+        if float(weights[top]) >= CARD_CREDIT_MIN_WEIGHT:
+            _credit(module, top, float(value))
+    return credited
+
+
+def card_utility_snapshot(bank: dict) -> dict[str, dict]:
+    """按卡键导出 utility，供每轮重建经验库后继承（簇冻结，键稳定）。"""
+    out = {}
+    for key, row in (bank.get("card_index") or {}).items():
+        stats = row.get("utility")
+        if isinstance(stats, dict) and int(stats.get("count") or 0) > 0:
+            out[key] = dict(stats)
+    for (module, cluster, group), card in (bank.get("cards_memory") or {}).items():
+        stats = card.get("utility")
+        if isinstance(stats, dict) and int(stats.get("count") or 0) > 0:
+            out[_card_key(module, cluster, group)] = dict(stats)
+    return out
+
+
+def restore_card_utilities(bank: dict, snapshot: dict[str, dict]) -> int:
+    restored = 0
+    for key, row in (bank.get("card_index") or {}).items():
+        stats = snapshot.get(key)
+        if stats is not None:
+            row["utility"] = dict(stats)
+            restored += 1
+    for (module, cluster, group), card in (bank.get("cards_memory") or {}).items():
+        stats = snapshot.get(_card_key(module, cluster, group))
+        if stats is not None:
+            card["utility"] = dict(stats)
+            restored += 1
+    bank.pop("_cache", None)
+    return restored
+
+
+def persist_card_utilities(bank: dict) -> int:
+    """把内存里的卡效用写回该库 module_memory.pt 的 cards 行；留出与下一轮检索读同一份。"""
+    from pathlib import Path
+
+    directory = bank.get("directory")
+    if not directory:
+        return 0
+    path = Path(directory) / "module_memory.pt"
+    if not path.is_file():
+        return 0
+    snapshot = card_utility_snapshot(bank)
+    index = load_checkpoint(path)
+    written = 0
+    for row in index.get("cards") or []:
+        stats = snapshot.get(_card_key(row["module"], row["cluster"], row["group"]))
+        if stats is None:
+            continue
+        row["utility"] = dict(stats)
+        row["use_count"] = int(stats.get("count") or 0)
+        row["neg_rate"] = float(stats.get("neg_rate") or 0.0)
+        written += 1
+    save_checkpoint(path, index)
+    return written
 
 
 def update_card_utilities(bank: dict, plans: list[dict], module_signals: dict[str, float]) -> None:
@@ -1879,9 +2017,11 @@ def query_total_packed_grads(
     device,
     settings: dict,
     layouts: dict,
-) -> tuple[torch.Tensor, list[torch.Tensor], dict[str, torch.Tensor]]:
-    """Query 总损失与打包梯度；ψ 用模块 LOO/Add-One，不再做职责分项反传。"""
-    from training.fomaml_roi import live_detection_loss
+    *,
+    parts: tuple[str, ...] | None = None,
+):
+    """Query 总损失与打包梯度；给 parts 时同一前向再返回分项损失和（第 4 项）。"""
+    from training.fomaml_roi import live_detection_loss_parts
     from training.theta0 import InsufficientEpisodeAnnotations
 
     import gc
@@ -1889,19 +2029,23 @@ def query_total_packed_grads(
     trainable = [parameter for parameter in detector.parameters() if parameter.requires_grad]
     total_accum = [torch.zeros_like(parameter) for parameter in trainable]
     total_loss = None
+    parts_loss = 0.0
     used = 0
     detector.train()
     for record in records:
-        total = live_detection_loss(
+        part_map = live_detection_loss_parts(
             detector, record, device, settings["loss"], settings["where_loss_weight"], settings["ignore_iou"],
         )
+        total = part_map["total"]
+        if parts:
+            parts_loss += float(sum(float(part_map[name].detach()) for name in parts))
         total_grads = torch.autograd.grad(total, trainable, allow_unused=True)
         for slot, grad in zip(total_accum, total_grads):
             if grad is not None:
                 slot.add_(grad.detach())
         total_loss = total.detach() if total_loss is None else total_loss + total.detach()
         used += 1
-        del total, total_grads
+        del total, total_grads, part_map
         gc.collect()
     if used == 0 or total_loss is None:
         raise InsufficientEpisodeAnnotations("Support 或 Query 没有可用的检测监督")
@@ -1916,10 +2060,12 @@ def query_total_packed_grads(
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
+    if parts:
+        return total_loss / scale, query_grads, packed_query, parts_loss / scale
     return total_loss / scale, query_grads, packed_query
 
 
-def query_parts_packed_grads(
+def records_parts_packed_grads(
     detector,
     records,
     device,
@@ -1936,7 +2082,7 @@ def query_parts_packed_grads(
 
     cleaned = tuple(str(name) for name in parts)
     if not cleaned:
-        raise ValueError("query_parts_packed_grads 需要至少一个分项")
+        raise ValueError("records_parts_packed_grads 需要至少一个分项")
     unknown = set(cleaned) - FO_PART_NAMES
     if unknown:
         raise ValueError(f"未知损失分项：{sorted(unknown)}")
@@ -1976,15 +2122,10 @@ def query_parts_packed_grads(
 
 
 def refuse_inject_plan(plan: dict, reason: str) -> None:
-    """正式注入否决：清 named / z，保留候选供日志。"""
-    plan["inject"] = False
-    plan["named"] = {}
-    plan["z_hard"] = 0.0
-    plan["null_decision"] = "null"
-    plan["applied_borrow_l2"] = 0.0
-    plan["borrow_over_step"] = 0.0
-    weights = list(plan.get("card_weight_list") or [])
-    plan["effective_card_weights"] = [0.0 for _ in weights]
+    """正式注入否决：与 force_close 同样关门（gate 前向 0、STE 反向），保留候选供日志。"""
+    was_forced = bool(plan.get("force_closed"))
+    force_close_plan(plan)
+    plan["force_closed"] = was_forced
     plan["utility_reject"] = str(reason)
     plan["parts_gate_refused"] = True
 
@@ -1998,7 +2139,7 @@ def gate_inject_by_parts_fo(
 ) -> list[str]:
     """对配置了分项标签的模块：若分项一阶 Û≤deadzone 则拒借。
 
-    Û = −⟨g_parts, z·ρ·step·mix⟩。用于拦住「全损失变好、定位/排序代理变差」的 Backbone。
+    Û = −⟨g_parts, z·ρ·step·mix⟩。parts_grads 必须来自 Support（留出不可读 Query）。
     """
     refused = []
     deadzone = float(deadzone)
@@ -2025,6 +2166,34 @@ def gate_inject_by_parts_fo(
             refuse_inject_plan(plan, "parts_fo_nonpositive")
             refused.append(module)
     return refused
+
+
+def support_parts_gate(
+    detector,
+    plans: list[dict],
+    support_records,
+    controller: GammaController,
+    device,
+    settings: dict,
+    layouts: dict,
+) -> list[str]:
+    """训练/留出/验证共用：用 Support 分项梯度否决分项一阶效用非正的注入。默认关。"""
+    policy = controller.policy
+    if not (bool(getattr(policy, "fo_enabled", False)) and bool(getattr(policy, "fo_inject_parts_gate", False))):
+        return []
+    label_parts = dict(getattr(policy, "fo_label_parts", {}) or {})
+    target = [
+        plan for plan in plans
+        if plan.get("inject") and plan["module"] in label_parts
+    ]
+    if not target:
+        return []
+    union = tuple(sorted({name for plan in target for name in label_parts[plan["module"]]}))
+    parts_grads = records_parts_packed_grads(detector, support_records, device, settings, layouts, union)
+    return gate_inject_by_parts_fo(
+        plans, parts_grads, label_parts=label_parts,
+        deadzone=float(getattr(policy, "fo_gate_deadzone", 0.0)),
+    )
 
 
 def gate_borrow_by_support(plans: list[dict], module_grads: dict[str, torch.Tensor]) -> None:
@@ -2226,25 +2395,30 @@ def module_utility_summary(episodes: dict) -> dict:
     return summary
 
 
-def mean_query_detection_loss(detector, records, device, settings: dict) -> float:
-    """只算 Query 检测损失均值，不反传、不打包梯度。"""
-    from training.fomaml_roi import live_detection_loss
+def mean_query_detection_loss(detector, records, device, settings: dict, parts: tuple[str, ...] | None = None):
+    """只算 Query 检测损失均值，不反传。给 parts 时返回 (总损失, 分项和)。"""
+    from training.fomaml_roi import live_detection_loss_parts
     from training.theta0 import InsufficientEpisodeAnnotations
 
     total = 0.0
+    parts_total = 0.0
     used = 0
     detector.train()
     for record in records:
-        loss = live_detection_loss(
+        part_map = live_detection_loss_parts(
             detector, record, device, settings["loss"], settings["where_loss_weight"], settings["ignore_iou"],
         )
-        total += float(loss.detach())
+        total += float(part_map["total"].detach())
+        if parts:
+            parts_total += float(sum(float(part_map[name].detach()) for name in parts))
         used += 1
-        del loss
+        del part_map
     detector.zero_grad(set_to_none=True)
     detector.eval()
     if used == 0:
         raise InsufficientEpisodeAnnotations("Support 或 Query 没有可用的检测监督")
+    if parts:
+        return total / float(used), parts_total / float(used)
     return total / float(used)
 
 
@@ -2258,14 +2432,16 @@ def apply_counterfactual_policy(
     card_probe: dict | None = None,
     task_utility: float | None = None,
     fo_gate: dict | None = None,
+    gate_utilities: dict[str, float] | None = None,
 ) -> dict:
     """按模块条件贡献 U_m 更新 ψ；可选 ρ/卡相对排序探针。AP Head 默认不进主损失。
 
-    first_order.supervise=true 时附加稠密一阶 listwise/门控损失，并把 null_sign 权重乘 scale。
+    exact_gate.enabled 时用精确 LOO/Add-One 门控标签（分项或总损失）直接监督 null_logit。
+    first_order.supervise=true 时附加稠密一阶 listwise；一阶门控只作用于 gate_loss_modules。
     """
     from training.transfer_policy import (
         ap_utility_nll, card_pair_policy_loss, card_probe_policy_loss, counterfactual_policy_loss,
-        first_order_card_listwise_loss, first_order_gate_loss, first_order_gate_report,
+        exact_gate_loss, first_order_card_listwise_loss, first_order_gate_loss, first_order_gate_report,
         plan_decision_features, rho_pair_policy_loss, rho_probe_policy_loss,
         utility_ap_sign_agreement,
     )
@@ -2288,6 +2464,24 @@ def apply_counterfactual_policy(
         )
     except ValueError:
         loss = None
+    exact_loss = None
+    if bool(getattr(policy, "exact_gate_enabled", False)) and gate_utilities:
+        for module, value in gate_utilities.items():
+            plan = by_module.get(module)
+            if plan is None:
+                continue
+            w_pos, w_neg = policy.exact_gate_class_weights(module)
+            try:
+                term, target = exact_gate_loss(
+                    plan, float(value), deadzone=float(policy.exact_gate_deadzone),
+                    pos_weight=w_pos, neg_weight=w_neg,
+                )
+            except ValueError:
+                continue
+            policy.record_exact_gate_label(module, target)
+            term = float(policy.exact_gate_loss_weight) * term
+            exact_loss = term if exact_loss is None else exact_loss + term
+            loss = term if loss is None else loss + term
     fo_card_loss = None
     fo_gate_loss = None
     if bool(getattr(policy, "fo_enabled", False)) and bool(getattr(policy, "fo_supervise", False)):
@@ -2307,6 +2501,8 @@ def apply_counterfactual_policy(
                 loss = card_term if loss is None else loss + card_term
             except ValueError:
                 pass
+            if plan["module"] not in getattr(policy, "fo_gate_loss_modules", set(MODULES)):
+                continue
             try:
                 gate_term, gate_target = first_order_gate_loss(
                     plan, utilities, deadzone=float(policy.fo_gate_deadzone),
@@ -2415,6 +2611,7 @@ def apply_counterfactual_policy(
             "fo_gate": fo_gate,
             "fo_card_loss": None,
             "fo_gate_loss": None,
+            "exact_gate_loss": None,
         }
     controller.policy.optimizer.zero_grad(set_to_none=True)
     loss.backward()
@@ -2437,6 +2634,7 @@ def apply_counterfactual_policy(
         "fo_gate": fo_gate,
         "fo_card_loss": None if fo_card_loss is None else float(fo_card_loss.detach()),
         "fo_gate_loss": None if fo_gate_loss is None else float(fo_gate_loss.detach()),
+        "exact_gate_loss": None if exact_loss is None else float(exact_loss.detach()),
     }
 
 
@@ -2694,8 +2892,9 @@ def counterfactual_adapt_query_loss(
     *,
     rng_cpu,
     rng_cuda,
-) -> float:
-    """反事实臂：恢复快照 → 注入 → Support 一步 → Query 损失。不打包梯度、不留参数快照。"""
+    parts: tuple[str, ...] | None = None,
+):
+    """反事实臂：恢复快照 → 注入 → Support 一步 → Query 损失。给 parts 时返回 (总, 分项和)。"""
     import gc
 
     from training.theta0 import _add_named_delta, _mean_module_grads
@@ -2717,12 +2916,14 @@ def counterfactual_adapt_query_loss(
     torch.set_rng_state(rng_cpu)
     if rng_cuda is not None:
         torch.cuda.set_rng_state(rng_cuda, device)
-    value = float(mean_query_detection_loss(detector, query_records, device, settings))
+    value = mean_query_detection_loss(detector, query_records, device, settings, parts=parts)
     detector.zero_grad(set_to_none=True)
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
-    return value
+    if parts:
+        return float(value[0]), float(value[1])
+    return float(value)
 
 
 def _pack_module_grad(detector, grads: list[torch.Tensor], module: str, layout: list[dict]) -> torch.Tensor:
@@ -2752,22 +2953,36 @@ def module_leave_one_out_utilities(
     *,
     rng_cpu,
     rng_cuda,
-) -> tuple[dict[str, float], dict[str, str], dict[str, float]]:
+    gate_parts: tuple[str, ...] | None = None,
+    parts_modules: set[str] | frozenset[str] = frozenset(),
+    loss_all_parts: float | None = None,
+) -> tuple[dict[str, float], dict[str, str], dict[str, float], dict[str, float]]:
     """模块条件贡献。已注入：U_m=L_{-m}-L_all；未注入：U_m=L_all-L_{all+m}（add-one，供重开）。
 
-    第三项 `loss_without_by_module`：该模块关闭时的 Query 损失，供 ρ/卡探针复用，避免再跑一轮适配。
+    第三项 `loss_without_by_module`：该模块关闭时的 Query 损失，供 ρ/卡探针复用。
+    第四项 `gate_utilities`：门控标签；parts_modules 内的模块用 gate_parts 分项损失算同一反事实差，
+    其余模块等于总损失 U_m。
     """
     del layouts  # 反事实轻路径不打包梯度
+    use_parts = bool(gate_parts) and loss_all_parts is not None
     utilities: dict[str, float] = {}
+    gate_utilities: dict[str, float] = {}
     kinds: dict[str, str] = {}
     loss_without_by_module: dict[str, float] = {}
     by_module = {plan["module"]: plan for plan in plans}
 
-    def _adapt_and_loss(borrow: dict) -> float:
-        return counterfactual_adapt_query_loss(
+    def _adapt_and_loss(borrow: dict, module: str) -> tuple[float, float | None]:
+        if use_parts and module in parts_modules:
+            total, part_sum = counterfactual_adapt_query_loss(
+                detector, snapshot, support_records, query_records, device, settings, alphas, borrow,
+                rng_cpu=rng_cpu, rng_cuda=rng_cuda, parts=gate_parts,
+            )
+            return float(total), float(part_sum)
+        total = counterfactual_adapt_query_loss(
             detector, snapshot, support_records, query_records, device, settings, alphas, borrow,
             rng_cpu=rng_cpu, rng_cuda=rng_cuda,
         )
+        return float(total), None
 
     for module in loo_modules:
         plan = by_module.get(module)
@@ -2781,9 +2996,13 @@ def module_leave_one_out_utilities(
                 if other["module"] == module or not other.get("inject"):
                     continue
                 borrow.update(other["named"])
-            loss_without = _adapt_and_loss(borrow)
+            loss_without, parts_without = _adapt_and_loss(borrow, module)
             loss_without_by_module[module] = float(loss_without)
             utilities[module] = float(loss_without - float(loss_all))
+            gate_utilities[module] = (
+                utilities[module] if parts_without is None
+                else float(parts_without - float(loss_all_parts))
+            )
             kinds[module] = "leave_one_out"
             continue
         # 未注入：正式臂已不含该模块，loss_all 即「无该模块」基线。
@@ -2798,11 +3017,15 @@ def module_leave_one_out_utilities(
             if other.get("inject"):
                 borrow.update(other["named"])
         borrow.update(candidate)
-        loss_with = _adapt_and_loss(borrow)
+        loss_with, parts_with = _adapt_and_loss(borrow, module)
         utilities[module] = float(float(loss_all) - loss_with)
+        gate_utilities[module] = (
+            utilities[module] if parts_with is None
+            else float(float(loss_all_parts) - parts_with)
+        )
         kinds[module] = "add_one"
     detector.load_state_dict(snapshot, strict=True)
-    return utilities, kinds, loss_without_by_module
+    return utilities, kinds, loss_without_by_module, gate_utilities
 
 
 def module_rho_and_card_probes(
@@ -3024,27 +3247,13 @@ def retrieval_fomaml_step(
     retrieval_seconds = perf_counter() - started
     gate_borrow_by_support(plans, gate_grads)
     parts_gate_refused: list[str] = []
-    if (
-        allow_borrow
-        and bool(getattr(controller.policy, "fo_inject_parts_gate", False))
-        and dict(getattr(controller.policy, "fo_label_parts", {}) or {})
-    ):
-        label_parts = dict(controller.policy.fo_label_parts)
-        needed = set()
-        for module, parts in label_parts.items():
-            plan = next((row for row in plans if row["module"] == module and row.get("inject")), None)
-            if plan is not None:
-                needed.update(parts)
-        if needed:
-            parts_grads = query_parts_packed_grads(
-                detector, query_records, device, settings, bank["layouts"], sorted(needed),
-            )
-            parts_gate_refused = gate_inject_by_parts_fo(
-                plans, parts_grads,
-                label_parts=label_parts,
-                deadzone=float(controller.policy.fo_gate_deadzone),
-            )
-            del parts_grads
+    if allow_borrow:
+        parts_gate_refused = support_parts_gate(
+            detector, plans, support_records, controller, device, settings, bank["layouts"],
+        )
+    label_parts = dict(getattr(controller.policy, "fo_label_parts", {}) or {})
+    gate_parts = tuple(sorted({name for parts in label_parts.values() for name in parts})) or None
+    want_gate_parts = bool(allow_borrow and gate_parts and getattr(controller.policy, "exact_gate_enabled", False))
     snapshot = _state_snapshot(detector)
     before = _parameter_snapshot(detector)
     borrow = {}
@@ -3076,18 +3285,28 @@ def retrieval_fomaml_step(
     rng_cuda = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
     # 借用臂：Query 损失 + θ 外循环梯度
     part_t = perf_counter()
-    query_loss, query_grads, packed_query = query_total_packed_grads(
-        detector, query_records, device, settings, bank["layouts"],
-    )
+    loss_all_parts = None
+    if want_gate_parts:
+        query_loss, query_grads, packed_query, loss_all_parts = query_total_packed_grads(
+            detector, query_records, device, settings, bank["layouts"], parts=gate_parts,
+        )
+    else:
+        query_loss, query_grads, packed_query = query_total_packed_grads(
+            detector, query_records, device, settings, bank["layouts"],
+        )
     loss_borrow = float(query_loss.detach()) if torch.is_tensor(query_loss) else float(query_loss)
     outer_parts["query_grad"] = perf_counter() - part_t
     detector.load_state_dict(snapshot, strict=True)
     # 对照臂：相同 Support/Query/RNG，无借用；FO 开启时在 Null θ' 上再取 Query 打包梯度作稠密标签。
     part_t = perf_counter()
-    loss_null = counterfactual_adapt_query_loss(
-        detector, snapshot, support_records, query_records, device, settings, alphas, {},
-        rng_cpu=rng_cpu, rng_cuda=rng_cuda,
-    )
+    if allow_borrow:
+        loss_null = counterfactual_adapt_query_loss(
+            detector, snapshot, support_records, query_records, device, settings, alphas, {},
+            rng_cpu=rng_cpu, rng_cuda=rng_cuda,
+        )
+    else:
+        # 不借时借用臂即对照臂，省一次适配。
+        loss_null = loss_borrow
     fo_gate = None
     if allow_borrow and bool(getattr(controller.policy, "fo_enabled", False)):
         # counterfactual 结束后检测器仍在 Null 适应权重上，直接反传 Query。
@@ -3101,10 +3320,9 @@ def retrieval_fomaml_step(
             rho_ref = float(probes[0])
         attach_dense_first_order_labels(plans, packed_null_query, rho_ref=rho_ref)
         # Backbone 等：用分项梯度覆盖稠密标签，使 gate/listwise 对齐 AP 代理而非全损失。
-        label_parts = dict(getattr(controller.policy, "fo_label_parts", {}) or {})
         if label_parts:
             needed = {part for parts in label_parts.values() for part in parts}
-            parts_grads = query_parts_packed_grads(
+            parts_grads = records_parts_packed_grads(
                 detector, query_records, device, settings, bank["layouts"], sorted(needed),
             )
             for plan in plans:
@@ -3124,9 +3342,12 @@ def retrieval_fomaml_step(
     card_probe = None
     if allow_borrow and loo_modules:
         part_t = perf_counter()
-        module_utilities, loo_kinds, loo_baselines = module_leave_one_out_utilities(
+        module_utilities, loo_kinds, loo_baselines, gate_utilities = module_leave_one_out_utilities(
             detector, snapshot, plans, support_records, query_records, device, settings, alphas,
             bank["layouts"], loss_borrow, loo_modules, rng_cpu=rng_cpu, rng_cuda=rng_cuda,
+            gate_parts=gate_parts if want_gate_parts else None,
+            parts_modules=frozenset(label_parts),
+            loss_all_parts=loss_all_parts,
         )
         outer_parts["loo"] = perf_counter() - part_t
         part_t = perf_counter()
@@ -3140,7 +3361,7 @@ def retrieval_fomaml_step(
         card_probe = probes.get("card_probe")
         del loo_baselines, probes
     else:
-        module_utilities, loo_kinds = {}, {}
+        module_utilities, loo_kinds, gate_utilities = {}, {}, {}
     detector.load_state_dict(snapshot, strict=True)
     restored, owner = _state_difference(detector, snapshot)
     if restored != 0.0:
@@ -3216,10 +3437,11 @@ def retrieval_fomaml_step(
         proxy = apply_counterfactual_policy(
             controller, plans, module_utilities, ap_targets=ap_targets,
             rho_probe=rho_probe, card_probe=card_probe, task_utility=utility,
-            fo_gate=fo_gate,
+            fo_gate=fo_gate, gate_utilities=gate_utilities,
         )
         if module_utilities:
             update_module_contributions(bank, module_utilities, plans)
+        credit_card_utilities(bank, plans, gate_utilities, card_probe)
     else:
         proxy = {
             "loss": 0.0,
@@ -3234,6 +3456,7 @@ def retrieval_fomaml_step(
             "fo_gate": fo_gate,
             "fo_card_loss": None,
             "fo_gate_loss": None,
+            "exact_gate_loss": None,
         }
     alpha_report = None
     if inner_lr_controller is not None:
@@ -3267,6 +3490,8 @@ def retrieval_fomaml_step(
         "query_loss_null": loss_null,
         "counterfactual_utility": utility,
         "module_utilities": module_utilities,
+        "gate_utilities": gate_utilities,
+        "exact_gate_loss": proxy.get("exact_gate_loss"),
         "loo_modules": list(loo_modules),
         "loo_kinds": loo_kinds,
         "force_closed": list(force_closed),

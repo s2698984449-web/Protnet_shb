@@ -245,14 +245,14 @@ def _memory_part_name(episode_id: str) -> str:
     return episode_id.replace(":", "_") + ".pt"
 
 
-def _prune_old_experience_epochs(run_dir: Path, keep_epoch: int) -> list[str]:
-    """只保留当前经验库目录，删除更早的 experience_epoch_*。"""
+def _prune_old_experience_epochs(run_dir: Path, keep_epoch, *extra_keep) -> list[str]:
+    """只保留当前（以及选中轮）经验库目录，删除其余 experience_epoch_*。"""
     import shutil
 
-    kept = f"experience_epoch_{int(keep_epoch)}"
+    kept = {f"experience_epoch_{int(epoch)}" for epoch in (keep_epoch, *extra_keep) if epoch}
     removed = []
     for path in sorted(run_dir.glob("experience_epoch_*")):
-        if not path.is_dir() or path.name == kept:
+        if not path.is_dir() or path.name in kept:
             continue
         shutil.rmtree(path, ignore_errors=True)
         removed.append(path.name)
@@ -507,11 +507,25 @@ def _rank_text(ranks: list[int]) -> str:
 
 
 def select_meta_val_episodes(episodes: list[dict], limit: int, seed: int) -> list[dict]:
-    """用固定种子抽取同一批 Meta-Val。limit 小于 1 时保留全部。"""
+    """用固定种子抽取同一批 Meta-Val；按产品族轮流取，子集也覆盖尽量多的族。limit 小于 1 时保留全部。"""
     ordered = sorted(episodes, key=lambda item: item["episode_id"])
     if int(limit) <= 0 or int(limit) >= len(ordered):
         return ordered
-    chosen = random.Random(int(seed)).sample(ordered, int(limit))
+    rng = random.Random(int(seed))
+    by_family: dict[str, list[dict]] = {}
+    for row in ordered:
+        by_family.setdefault(str(row.get("family_id")), []).append(row)
+    queues = []
+    for family in sorted(by_family):
+        rows = list(by_family[family])
+        rng.shuffle(rows)
+        queues.append(rows)
+    rng.shuffle(queues)
+    chosen = []
+    while len(chosen) < int(limit):
+        for rows in queues:
+            if rows and len(chosen) < int(limit):
+                chosen.append(rows.pop(0))
     return sorted(chosen, key=lambda item: item["episode_id"])
 
 
@@ -1093,7 +1107,26 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
     val_tracker = None
     val_episodes = []
     val_csv = run_dir / "meta_val_ap50.csv"
-    if meta.get("val_ap50") and cursor["status"] != "finalize":
+    allow_borrow = bool(meta.get("allow_borrow", True))
+    # 检索式：Meta-Val 走留出同协议两臂，按 Borrow（不借时按 K1）AP50 选 query_best。
+    retrieval_val = bool(meta.get("val_ap50")) and bool(meta.get("experience_bank"))
+    best_val = None
+    if retrieval_val:
+        val_episodes = load_meta_val_episodes(
+            provenance, int(meta.get("val_max_episodes") or 0), int(provenance["seed"]),
+        )
+        result.setdefault("meta_val_ap50", [])
+        for row in result["meta_val_ap50"]:
+            score = row.get("selection_ap50")
+            if score is not None and (best_val is None or float(score) > best_val):
+                best_val = float(score)
+        print(
+            f"Meta-Val（留出协议）{len(val_episodes)} 条 Episode，"
+            f"{len({row['family_id'] for row in val_episodes})} 个产品族，"
+            f"选模指标={'borrow_ap50' if allow_borrow else 'null_ap50'}",
+            flush=True,
+        )
+    elif meta.get("val_ap50") and cursor["status"] != "finalize":
         val_episodes = load_meta_val_episodes(
             provenance, int(meta.get("val_max_episodes") or 0), int(provenance["seed"]),
         )
@@ -1264,16 +1297,26 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                         f"{'（续跑增量）' if resume_deltas else ''}",
                         flush=True,
                     )
+                    from training.experience_bank import (
+                        card_utility_snapshot, persist_card_utilities, restore_card_utilities,
+                    )
+
+                    carried = card_utility_snapshot(retrieval_bank)
                     refresh_experience_cards(
                         retrieval_bank["directory"], detector, epoch_dir, adapter, episodes, device, meta,
                         resume_deltas=resume_deltas,
                     )
                     retrieval_bank = load_experience_bank(epoch_dir, current_hash)
+                    if carried:
+                        # 簇在刷新间冻结，卡键稳定：沿用已累计的卡效用。
+                        restored_cards = restore_card_utilities(retrieval_bank, carried)
+                        persist_card_utilities(retrieval_bank)
+                        print(f"FOMAML 卡效用沿用 {restored_cards}/{len(carried)} 张", flush=True)
                     library = _hydrate_library(module_memory, library_index, memory_parts)
-                    pruned = _prune_old_experience_epochs(run_dir, epoch)
+                    pruned = _prune_old_experience_epochs(run_dir, epoch, best_epoch if retrieval_val else 0)
                     if pruned:
                         print(
-                            f"FOMAML 只保留当前经验库 experience_epoch_{epoch}，已删 {','.join(pruned)}",
+                            f"FOMAML 只保留当前/选中经验库 experience_epoch_{epoch}，已删 {','.join(pruned)}",
                             flush=True,
                         )
             for index, episode in enumerate(order):
@@ -1324,10 +1367,10 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                     auditing = False
                     if retrieval_bank is not None:
                         _fomaml_phase(trace, "检索")
-                        # 条件化协议：Null 进 Softmax，禁止随机整任务不借。
+                        # 条件化协议：Null 进 Softmax；allow_borrow=False 仅用于公平 K1 对照训练。
                         step = retrieval_fomaml_step(
                             initializer.module, optimizer, support_records, query_records, episode,
-                            retrieval_bank, gamma_controller, device, meta, allow_borrow=True,
+                            retrieval_bank, gamma_controller, device, meta, allow_borrow=allow_borrow,
                             inner_lr_controller=inner_lr_controller,
                             theta0_state=theta0_weights, adapter=adapter,
                             writable_cache=run_dir / "feature_cache",
@@ -1539,7 +1582,43 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                 borrow_rate = epoch_borrow_rate(current["episodes"])
                 current["borrow_rate"] = borrow_rate
             result["history"].append(current)
-            improved = best_loss is None or epoch_loss < best_loss - min_delta
+            if retrieval_bank is not None:
+                from training.experience_bank import module_inner_lrs, persist_card_utilities
+
+                persist_card_utilities(retrieval_bank)
+            val_row = None
+            if retrieval_val:
+                from training.meta_transfer import retrieval_val_arms
+
+                val_alphas, _val_hits = module_inner_lrs(meta, inner_lr_controller)
+                val_row = retrieval_val_arms(
+                    detector, val_episodes, adapter, retrieval_bank, gamma_controller, val_alphas,
+                    device, meta, theta0_weights,
+                    seed=int(provenance["seed"]), allow_borrow=allow_borrow,
+                    writable_cache=run_dir / "feature_cache", extra_caches=[run_dir / "feature_cache"],
+                )
+                selection_ap50 = val_row["borrow_ap50"] if allow_borrow else val_row["null_ap50"]
+                val_row = {
+                    "epoch": epoch, "selection_ap50": float(selection_ap50),
+                    "null_ap50": val_row["null_ap50"], "borrow_ap50": val_row["borrow_ap50"],
+                    "borrow_minus_null": val_row["borrow_minus_null"],
+                    "injected_counts": val_row["injected_counts"],
+                    "eval_seconds": val_row["eval_seconds"], "train_query_loss": epoch_loss,
+                }
+                result["meta_val_ap50"].append(val_row)
+                current["meta_val"] = val_row
+                borrow_val = "-" if val_row["borrow_ap50"] is None else f"{val_row['borrow_ap50']:.4f}"
+                print(
+                    f"Meta-Val（留出协议）epoch={epoch} K1={val_row['null_ap50']:.4f} "
+                    f"Borrow={borrow_val} 注入次数={val_row['injected_counts']} "
+                    f"eval_seconds={val_row['eval_seconds']:.1f}",
+                    flush=True,
+                )
+                improved = best_val is None or float(selection_ap50) > best_val + 1e-9
+                if improved:
+                    best_val = float(selection_ap50)
+            else:
+                improved = best_loss is None or epoch_loss < best_loss - min_delta
             if improved:
                 best_loss = epoch_loss
                 best_epoch = epoch
@@ -1556,18 +1635,23 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                 if inner_lr_controller is not None:
                     best_payload["inner_lr_state"] = inner_lr_controller.state_dict()
                     best_payload["inner_lr_snapshot"] = inner_lr_controller.current()[0]
+                if val_row is not None:
+                    best_payload["selection"] = "meta_val_retrieval"
+                    best_payload["meta_val"] = dict(val_row)
                 save_checkpoint(run_dir / "query_best.pt", best_payload)
             else:
                 stall += 1
             _save_metrics(metrics_path, result)
             borrow_txt = "-" if borrow_rate is None else f"{float(borrow_rate):.3f}"
+            val_txt = "" if best_val is None else f" best_val_ap50={best_val:.4f}"
             print(
                 f"FOMAML epoch={epoch} mean_query={epoch_loss:.6f} best={best_loss:.6f} "
-                f"stall={stall} borrow_rate={borrow_txt}",
+                f"best_epoch={best_epoch}{val_txt} stall={stall} borrow_rate={borrow_txt}",
                 flush=True,
             )
             if (
                 gamma_controller is not None
+                and allow_borrow
                 and borrow_rate is not None
                 and (
                     float(borrow_rate) < float(gamma_controller.policy.fo_borrow_rate_min)
@@ -1588,7 +1672,7 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                 )
                 write_resume(epoch, len(order), False, status="finalize")
                 break
-            if val_tracker is not None:
+            if val_tracker is not None and not retrieval_val:
                 ap50, query_loss, eval_seconds = borrow_off_ap50(
                     detector, val_episodes, adapter, device, meta, int(provenance["seed"]),
                 )
@@ -1666,7 +1750,7 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                 keep_epoch = int(bank_name.rsplit("_", 1)[-1])
             except ValueError:
                 pass
-        _prune_old_experience_epochs(run_dir, keep_epoch)
+        _prune_old_experience_epochs(run_dir, keep_epoch, best_epoch if retrieval_val else 0)
         save_checkpoint(run_dir / "module_memory.pt", {
             "episodes": module_memory, "modules": list(_MEMORY_MODULES),
         })
@@ -1689,6 +1773,12 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
             rate = audit["hits"][name] / audit["episodes"]
             parts.append(f"{name} hit_rate={rate:.3f} {_rank_text(audit['ranks'][name])}")
         print("预筛核对 " + " ".join(parts), flush=True)
+    if retrieval_val:
+        print(
+            f"Meta-Val（留出协议）选中第 {best_epoch} 轮写入 query_best.pt，"
+            f"{'Borrow' if allow_borrow else 'K1'} AP50={'-' if best_val is None else f'{best_val:.4f}'}",
+            flush=True,
+        )
     if val_tracker is not None and val_tracker["selection"] == "theta0_best":
         print("Meta-Val AP50 没有任何训练轮超过 θ0，val_best.pt 标记为 theta0_best", flush=True)
     elif val_tracker is not None:
@@ -1736,6 +1826,7 @@ def train_theta0_fomaml(
     theta0: Path, run_name: str, pilot: bool, dry_run: bool, prescreen_k: int = 0, prescreen_audit: int = 0,
     prescreen_audit_every: int = 10, sketch_dim: int = SKETCH_DIM, val_ap50: bool = False, val_max_episodes: int = 0,
     resume: bool = False, experience_bank: Path | None = None, epochs: int | None = None,
+    no_borrow: bool = False,
 ) -> dict:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", run_name):
         raise ValueError("run-name 只能使用字母、数字、连字符和下划线")
@@ -1804,6 +1895,7 @@ def train_theta0_fomaml(
     settings["sketch_dim"] = int(sketch_dim)
     settings["val_ap50"] = bool(val_ap50)
     settings["val_max_episodes"] = int(val_max_episodes)
+    settings["allow_borrow"] = not bool(no_borrow)
     if settings["prescreen_audit_every"] < 1:
         raise ValueError("prescreen-audit-every 必须为正")
     if settings["sketch_dim"] < 1:

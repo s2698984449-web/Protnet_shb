@@ -2044,6 +2044,125 @@ def _borrow_named_from_plans(
     return borrow
 
 
+def _product_macro_ap50(rows: list[dict]) -> float:
+    by_product: dict[str, list[float]] = {}
+    for row in rows:
+        by_product.setdefault(str(row["product"]), []).append(float(row["ap50"]))
+    if not by_product:
+        raise ValueError("没有可汇总的 AP50")
+    return float(sum(sum(values) / len(values) for values in by_product.values()) / len(by_product))
+
+
+def retrieval_val_arms(
+    detector,
+    episodes: list[dict],
+    adapter,
+    bank: dict,
+    gamma,
+    alpha_values: dict[str, float],
+    device,
+    settings: dict,
+    theta0_state: dict,
+    *,
+    seed: int,
+    allow_borrow: bool,
+    writable_cache=None,
+    extra_caches=None,
+) -> dict:
+    """Meta-Val 上按留出协议跑 K=1 Null 与检索 Borrow 两臂（硬门控、Support 否决、同种子）。
+
+    只读 Support 做决策；θ、ψ、α、RNG 与阈值评估后全部恢复。
+    """
+    from training.experience_bank import (
+        gate_borrow_by_support, holdout_borrow_plan, retrieval_support_adapt, support_packed_grads,
+        support_parts_gate, task_signature,
+    )
+    from training.theta0 import _capture_rng_state, _restore_rng_state
+
+    if not episodes:
+        raise ValueError("Meta-Val 评估没有 Episode")
+    evaluation = dict(adapter.config["evaluation"])
+    evaluation["batch_size"] = 1
+    evaluation["prefetch_images"] = False
+    snapshot = {key: value.detach().cpu().clone() for key, value in detector.state_dict().items()}
+    flags = [(parameter, parameter.requires_grad) for parameter in detector.parameters()]
+    was_training = detector.training
+    rng = _capture_rng_state()
+    threshold_before = float(gamma.policy.null_eval_threshold)
+    started = perf_counter()
+    null_rows, borrow_rows, injected_counts = [], [], {}
+
+    def _seed(index: int) -> None:
+        torch.manual_seed(int(seed) + int(index))
+        if device.type == "cuda":
+            torch.cuda.manual_seed_all(int(seed) + int(index))
+
+    def _restore() -> None:
+        detector.load_state_dict(snapshot, strict=True)
+        detector.eval()
+
+    try:
+        for index, episode in enumerate(episodes, start=1):
+            _seed(index)
+            signature = task_signature(
+                adapter, episode, bank, detector, device, settings, theta0_state,
+                writable_cache, False, extra_caches,
+            )
+            support = signature["support_records"]
+            _seed(index)
+            detector.train()
+            retrieval_support_adapt(detector, support, device, settings, alpha_values, {})
+            detector.eval()
+            null_score = _score_adapted_episode(detector, episode, adapter, device, evaluation)
+            null_rows.append(null_score)
+            _restore()
+            if not allow_borrow:
+                continue
+            keys = {name: signature["keys"][name] for name in ("Appearance", "Morphology", "Difference")}
+            support_grads = support_packed_grads(detector, support, device, settings, bank["layouts"])
+            _restore()
+            step_l2 = {
+                module: float(alpha_values[module]) * float(torch.linalg.vector_norm(support_grads[module].reshape(-1)))
+                for module in alpha_values
+            }
+            plans = holdout_borrow_plan(
+                bank, episode, keys, gamma, support, step_l2=step_l2,
+                null_eval_threshold=threshold_before, support_grads=support_grads,
+            )
+            gate_borrow_by_support(plans, support_grads)
+            support_parts_gate(detector, plans, support, gamma, device, settings, bank["layouts"])
+            _restore()
+            borrow = {}
+            for plan in plans:
+                if plan["inject"]:
+                    borrow.update(plan["named"])
+                    injected_counts[plan["module"]] = injected_counts.get(plan["module"], 0) + 1
+            _seed(index)
+            detector.train()
+            retrieval_support_adapt(detector, support, device, settings, alpha_values, borrow)
+            detector.eval()
+            borrow_rows.append(_score_adapted_episode(detector, episode, adapter, device, evaluation))
+            _restore()
+            del plans, borrow, support_grads
+    finally:
+        detector.load_state_dict(snapshot, strict=True)
+        for parameter, flag in flags:
+            parameter.requires_grad_(flag)
+        detector.train(was_training)
+        gamma.policy.null_eval_threshold = threshold_before
+        _restore_rng_state(rng)
+    null_ap50 = _product_macro_ap50(null_rows)
+    borrow_ap50 = _product_macro_ap50(borrow_rows) if borrow_rows else None
+    return {
+        "null_ap50": null_ap50,
+        "borrow_ap50": borrow_ap50,
+        "borrow_minus_null": None if borrow_ap50 is None else float(borrow_ap50 - null_ap50),
+        "episodes": len(null_rows),
+        "injected_counts": injected_counts,
+        "eval_seconds": perf_counter() - started,
+    }
+
+
 def run_retrieval_holdout(
     supervised: Path, checkpoint: Path, run_name: str,
     device: str = "cuda", decode_workers: int | None = None,
@@ -2058,7 +2177,8 @@ def run_retrieval_holdout(
     from training.experience_bank import (
         _cache_directories, attach_first_order_ratio, bank_card_attenuation, gate_borrow_by_support,
         gamma_runtime_values, holdout_borrow_plan, mean_query_detection_loss, module_utility_report,
-        module_utility_summary, retrieval_support_adapt, support_packed_grads, task_signature,
+        module_utility_summary, retrieval_support_adapt, support_packed_grads, support_parts_gate,
+        task_signature,
     )
     from training.retrieval_memory import MODULES
     from training.theta0 import _usable_phase_views
@@ -2240,28 +2360,11 @@ def run_retrieval_holdout(
             )
             gate_borrow_by_support(plans, support_grads)
             attach_first_order_ratio(plans, support_grads, query_grads, values)
-            parts_gate_refused = []
-            if (
-                bool(getattr(gamma.policy, "fo_inject_parts_gate", False))
-                and dict(getattr(gamma.policy, "fo_label_parts", {}) or {})
-            ):
-                from training.experience_bank import gate_inject_by_parts_fo, query_parts_packed_grads
-
-                label_parts = dict(gamma.policy.fo_label_parts)
-                needed = set()
-                for module, parts in label_parts.items():
-                    if any(plan["module"] == module and plan.get("inject") for plan in plans):
-                        needed.update(parts)
-                if needed:
-                    parts_grads = query_parts_packed_grads(
-                        detector, query_records, device, settings, bank["layouts"], sorted(needed),
-                    )
-                    parts_gate_refused = gate_inject_by_parts_fo(
-                        plans, parts_grads,
-                        label_parts=label_parts,
-                        deadzone=float(gamma.policy.fo_gate_deadzone),
-                    )
-                    del parts_grads
+            # 注入否决只读 Support（与训练同一函数）；Query 只用于事后记账。
+            parts_gate_refused = support_parts_gate(
+                detector, plans, support, gamma, device, settings, bank["layouts"],
+            )
+            _restore(snapshot)
             borrow = {}
             for plan in plans:
                 if plan["inject"]:

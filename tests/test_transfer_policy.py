@@ -91,8 +91,9 @@ class TransferPolicyTest(unittest.TestCase):
     def test_policy_kind_rejects_old(self):
         from training.transfer_policy import COMPATIBLE_POLICY_KINDS
 
-        self.assertEqual(POLICY_KIND, "conditional_transfer_v54")
+        self.assertEqual(POLICY_KIND, "conditional_transfer_v55")
         self.assertIn("conditional_transfer_v53", COMPATIBLE_POLICY_KINDS)
+        self.assertIn("conditional_transfer_v54", COMPATIBLE_POLICY_KINDS)
         controller = GammaController()
         self.assertEqual(controller.state_dict()["kind"], POLICY_KIND)
         with self.assertRaises(ValueError):
@@ -274,7 +275,7 @@ class TransferPolicyTest(unittest.TestCase):
         self.assertTrue(controller.policy.rho_pairwise)
         self.assertTrue(controller.policy.card_probe)
         self.assertTrue(controller.policy.card_pairwise)
-        self.assertTrue(controller.policy.probe_alternate)
+        self.assertFalse(controller.policy.probe_alternate)
         self.assertAlmostEqual(float(controller.policy.rho_deadzone_rel), 0.05, places=5)
         self.assertAlmostEqual(float(controller.policy.null_sign_refuse_weight), 2.0, places=5)
         self.assertAlmostEqual(float(controller.policy.null_sign_accept_weight), 1.0, places=5)
@@ -296,7 +297,11 @@ class TransferPolicyTest(unittest.TestCase):
             controller.policy.fo_label_parts.get("Backbone"),
             ("ranking", "hard_negative", "localization"),
         )
-        self.assertTrue(controller.policy.fo_inject_parts_gate)
+        self.assertFalse(controller.policy.fo_inject_parts_gate)
+        self.assertEqual(controller.policy.fo_gate_loss_modules, {"Backbone"})
+        self.assertTrue(controller.policy.exact_gate_enabled)
+        self.assertAlmostEqual(float(controller.policy.exact_gate_loss_weight), 1.0, places=5)
+        self.assertAlmostEqual(float(controller.policy.exact_gate_deadzone), 0.0001, places=6)
         self.assertEqual(
             controller.policy.fo_parts_for("Backbone"),
             ("ranking", "hard_negative", "localization"),
@@ -503,6 +508,108 @@ class TransferPolicyTest(unittest.TestCase):
         self.assertEqual(refused2, [])
         self.assertTrue(keep["inject"])
         self.assertGreater(float(keep["fo_parts_utility"]), 0.0)
+
+    def _borrowing_plan(self, bank, controller):
+        with torch.no_grad():
+            controller.policy.policy.null_head.bias.fill_(-8.0)
+        plan = plan_module_borrow(
+            bank, "Backbone", torch.tensor([4.0, 0.0, 0.0, 0.0]), 1, {"mvtec:bottle"}, controller, True,
+            support_step_l2=1.0,
+        )
+        self.assertTrue(plan["inject"])
+        return plan
+
+    def test_refuse_inject_closes_gate_like_force_close(self):
+        from training.experience_bank import refuse_inject_plan
+
+        controller = GammaController()
+        plan = self._borrowing_plan(_bank(), controller)
+        refuse_inject_plan(plan, "parts_fo_nonpositive")
+        self.assertFalse(plan["inject"])
+        self.assertEqual(float(plan["borrow_gate"].detach()), 0.0)
+        self.assertTrue(plan["borrow_gate"].requires_grad)
+        self.assertFalse(plan.get("force_closed"))
+        self.assertTrue(plan["parts_gate_refused"])
+
+    def test_exact_gate_negative_utility_pushes_toward_null(self):
+        controller = GammaController()
+        plan = self._borrowing_plan(_bank(), controller)
+        before = float(controller.policy.policy.null_head.bias.detach())
+        out = apply_counterfactual_policy(controller, [plan], {}, gate_utilities={"Backbone": -0.01})
+        after = float(controller.policy.policy.null_head.bias.detach())
+        self.assertIsNotNone(out["exact_gate_loss"])
+        self.assertGreater(after, before)
+        self.assertEqual(controller.policy._exact_gate_counts["Backbone"], [0, 1])
+
+    def test_exact_gate_deadzone_and_class_weights(self):
+        from training.transfer_policy import exact_gate_loss
+
+        controller = GammaController()
+        plan = self._borrowing_plan(_bank(), controller)
+        with self.assertRaises(ValueError):
+            exact_gate_loss(plan, 1e-6, deadzone=1e-4)
+        for _ in range(9):
+            controller.policy.record_exact_gate_label("Backbone", 1.0)
+        w_pos, w_neg = controller.policy.exact_gate_class_weights("Backbone")
+        self.assertLess(w_pos, 1.0)
+        self.assertGreater(w_neg, 1.0)
+        self.assertLessEqual(w_neg, controller.policy.exact_gate_max_class_weight)
+        state = controller.state_dict()
+        fresh = GammaController()
+        fresh.load_state_dict(state)
+        self.assertEqual(fresh.policy._exact_gate_counts["Backbone"], [9, 0])
+
+    def test_amplitude_term_does_not_push_card_logits(self):
+        controller = GammaController()
+        plan = self._borrowing_plan(_bank(), controller)
+        loss = counterfactual_policy_loss(
+            [plan], {"Backbone": 0.5},
+            null_sign_refuse_weight=0.0, null_sign_accept_weight=0.0,
+        )
+        logits = plan["card_logits"]
+        logits.retain_grad()
+        loss.backward()
+        self.assertTrue(logits.grad is None or float(logits.grad.abs().sum()) == 0.0)
+
+    def test_card_utility_credit_and_carry_over(self):
+        from training.experience_bank import (
+            card_utility_snapshot, credit_card_utilities, restore_card_utilities,
+        )
+
+        bank = _bank()
+        controller = GammaController()
+        plan = self._borrowing_plan(bank, controller)
+        before = int(bank["cards_memory"][("Backbone", 0, 0)]["utility"]["count"])
+        credited = credit_card_utilities(
+            bank, [plan], {"Backbone": -0.02},
+            {"module": "Backbone", "pairwise": False, "index": 0, "utility": 0.03},
+        )
+        self.assertEqual(credited, 2)
+        stats = bank["cards_memory"][("Backbone", 0, 0)]["utility"]
+        self.assertEqual(int(stats["count"]), before + 2)
+        snap = card_utility_snapshot(bank)
+        fresh = _bank()
+        restored = restore_card_utilities(fresh, snap)
+        self.assertGreater(restored, 0)
+        self.assertEqual(int(fresh["cards_memory"][("Backbone", 0, 0)]["utility"]["count"]), before + 2)
+
+    def test_meta_val_subset_covers_families(self):
+        from training.theta0 import select_meta_val_episodes
+
+        rows = [
+            {"episode_id": f"{family}-{index}", "family_id": family}
+            for family in ("a", "b", "c", "d", "e") for index in range(4)
+        ]
+        chosen = select_meta_val_episodes(rows, 10, 3)
+        self.assertEqual(len(chosen), 10)
+        counts = {}
+        for row in chosen:
+            counts[row["family_id"]] = counts.get(row["family_id"], 0) + 1
+        self.assertEqual(set(counts.values()), {2})
+        self.assertEqual(
+            [row["episode_id"] for row in chosen],
+            [row["episode_id"] for row in select_meta_val_episodes(rows, 10, 3)],
+        )
 
 
 if __name__ == "__main__":

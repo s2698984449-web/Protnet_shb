@@ -52,7 +52,14 @@ def main() -> None:
     fomaml.add_argument("--prescreen-audit", type=int, default=0, help="全量核对的次数上限，0 表示不核对")
     fomaml.add_argument("--prescreen-audit-every", type=int, default=10, help="可选源超过 2k 之后，每隔多少条任务抽一条全量核对")
     fomaml.add_argument("--sketch-dim", type=int, default=4096, help="Feature 和 Where 草图维度")
-    fomaml.add_argument("--val-ap50", action="store_true", help="每个 epoch 结束在 Meta-Val 上比较当前权重和 θ0 的 AP50，借用关闭")
+    fomaml.add_argument(
+        "--val-ap50", action="store_true",
+        help="每个 epoch 结束评 Meta-Val；检索式按留出协议跑 K1/Borrow 两臂并据此选 query_best.pt",
+    )
+    fomaml.add_argument(
+        "--no-borrow", action="store_true",
+        help="公平 K1 对照：同一检索训练流程但从不注入，选模用 Meta-Val K1 AP50",
+    )
     fomaml.add_argument("--val-max-episodes", type=int, default=0, help="Meta-Val 最多使用多少条 Episode，0 表示全部")
     fomaml.add_argument(
         "--experience-bank", type=Path, required=True,
@@ -110,6 +117,7 @@ def main() -> None:
             args.theta0, args.run_name, args.pilot, args.dry_run, args.prescreen_k, args.prescreen_audit,
             args.prescreen_audit_every, args.sketch_dim, args.val_ap50, args.val_max_episodes,
             args.resume, experience_bank=args.experience_bank, epochs=args.epochs or None,
+            no_borrow=args.no_borrow,
         )
     elif args.command == "experience-bank":
         import re
