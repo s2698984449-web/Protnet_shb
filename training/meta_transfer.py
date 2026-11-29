@@ -2240,6 +2240,28 @@ def run_retrieval_holdout(
             )
             gate_borrow_by_support(plans, support_grads)
             attach_first_order_ratio(plans, support_grads, query_grads, values)
+            parts_gate_refused = []
+            if (
+                bool(getattr(gamma.policy, "fo_inject_parts_gate", False))
+                and dict(getattr(gamma.policy, "fo_label_parts", {}) or {})
+            ):
+                from training.experience_bank import gate_inject_by_parts_fo, query_parts_packed_grads
+
+                label_parts = dict(gamma.policy.fo_label_parts)
+                needed = set()
+                for module, parts in label_parts.items():
+                    if any(plan["module"] == module and plan.get("inject") for plan in plans):
+                        needed.update(parts)
+                if needed:
+                    parts_grads = query_parts_packed_grads(
+                        detector, query_records, device, settings, bank["layouts"], sorted(needed),
+                    )
+                    parts_gate_refused = gate_inject_by_parts_fo(
+                        plans, parts_grads,
+                        label_parts=label_parts,
+                        deadzone=float(gamma.policy.fo_gate_deadzone),
+                    )
+                    del parts_grads
             borrow = {}
             for plan in plans:
                 if plan["inject"]:
@@ -2273,6 +2295,12 @@ def run_retrieval_holdout(
                     else float(null_score["ap75"]) - float(k0_score["ap75"])
                 ),
                 "borrow_injected": {plan["module"]: bool(plan["inject"]) for plan in plans},
+                "parts_gate_refused": list(parts_gate_refused),
+                "fo_parts_utility": {
+                    plan["module"]: float(plan["fo_parts_utility"])
+                    for plan in plans
+                    if plan.get("fo_parts_utility") is not None
+                },
                 "source_groups": {plan["module"]: list(plan.get("source_groups") or []) for plan in plans},
                 "modules": module_utility_report(plans, values),
             }

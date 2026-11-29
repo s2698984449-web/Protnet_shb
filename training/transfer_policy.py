@@ -1,9 +1,11 @@
-"""条件化模块知识迁移 v5.3：v5.2 + Support/Query 一阶对齐特征与稠密标签。
+"""条件化模块知识迁移 v5.4：v5.3 + Backbone 分项一阶标签与注入否决。
 
 相似度只负责召回；MLP 选卡、硬门控 z、强度 ρ。
 动作 a_m=(z_m, c_m, ρ_m)：z_m=0 时注入严格为 0。
 ψ 默认可读 Support 对齐特征（非硬规则）；稠密一阶 Query 标签默认只日志。
 精确 LOO/Add-One 仍可作稀疏校准；AP 效用与损失效用分账。
+v5.4：对易损失↓AP↓ 的模块（默认 Backbone）用 ranking/hard_neg/loc 分项梯度
+作门控标签，并可在注入前用同一分项 U 否决「全损失说借、定位排序说伤」的块。
 """
 
 from __future__ import annotations
@@ -17,10 +19,16 @@ import torch.nn.functional as F
 from training.retrieval_memory import MODULES, load_retrieval_config
 
 _EPS = 1e-12
-POLICY_KIND = "conditional_transfer_v53"
+POLICY_KIND = "conditional_transfer_v54"
+# 留出可加载 v53 决策权重；新训写 v54。
+COMPATIBLE_POLICY_KINDS = frozenset({"conditional_transfer_v53", "conditional_transfer_v54"})
 UTILITY_FEATURE_DIM = 4  # mean, std, log1p(count), neg_rate
 # cos(g,d), ⟨g,d⟩/‖g‖, ‖d_⊥‖/‖d‖, log‖d‖, log‖g‖
 ALIGN_FEATURE_DIM = 5
+# 分项一阶可用的 Query 损失名（与 live_detection_loss_parts 对齐）。
+FO_PART_NAMES = frozenset({
+    "where", "roi", "positive", "ranking", "hard_negative", "localization", "roi_total", "total",
+})
 
 # Backbone → Where → RoiFeature → Class / Box
 UPSTREAM_OF: dict[str, tuple[str, ...]] = {
@@ -445,6 +453,23 @@ class TransferPolicyController:
             raise ValueError("first_order.null_sign_scale 必须 ≥ 0")
         if not 0.0 <= self.fo_borrow_rate_min <= self.fo_borrow_rate_max <= 1.0:
             raise ValueError("first_order.borrow_rate_min/max 须满足 0≤min≤max≤1")
+        # 模块→分项：用更贴近 AP 的损失子项造稠密标签；空=仍用全损失。
+        raw_parts = fo.get("label_parts") or {}
+        if not isinstance(raw_parts, dict):
+            raise ValueError("first_order.label_parts 须为 {module: [part,...]}")
+        self.fo_label_parts: dict[str, tuple[str, ...]] = {}
+        for module, parts in raw_parts.items():
+            name = str(module)
+            if name not in MODULES:
+                raise ValueError(f"first_order.label_parts 含未知模块：{name}")
+            if not parts:
+                raise ValueError(f"first_order.label_parts[{name}] 不能为空")
+            cleaned = tuple(str(part) for part in parts)
+            unknown_parts = set(cleaned) - FO_PART_NAMES
+            if unknown_parts:
+                raise ValueError(f"first_order.label_parts[{name}] 含未知分项：{sorted(unknown_parts)}")
+            self.fo_label_parts[name] = cleaned
+        self.fo_inject_parts_gate = bool(fo.get("inject_parts_gate", bool(self.fo_label_parts)))
         self._loo_cursor = 0
         self._rho_probe_cursor = 0
         self._rho_pair_cursor = 0
@@ -470,6 +495,11 @@ class TransferPolicyController:
     def fo_supervises(self, module: str) -> bool:
         """是否对该模块施加稠密一阶辅助损失。"""
         return bool(self.fo_enabled) and bool(self.fo_supervise) and module in self.fo_supervise_modules
+
+    def fo_parts_for(self, module: str) -> tuple[str, ...] | None:
+        """该模块稠密标签/注入否决用的损失分项；None 表示全损失。"""
+        parts = self.fo_label_parts.get(module)
+        return None if not parts else tuple(parts)
 
     def next_loo_modules(self) -> list[str]:
         """轮换抽出本步要做 Leave-One-Out 的模块。"""
@@ -561,8 +591,10 @@ class TransferPolicyController:
 
     def load_state_dict(self, payload: dict) -> None:
         kind = payload.get("kind")
-        if kind is not None and kind != POLICY_KIND:
-            raise ValueError(f"决策网络须为 {POLICY_KIND}，收到 {kind}，请重新训练")
+        if kind is not None and kind not in COMPATIBLE_POLICY_KINDS:
+            raise ValueError(
+                f"决策网络须为 {sorted(COMPATIBLE_POLICY_KINDS)} 之一，收到 {kind}，请重新训练"
+            )
         if "key_dim" in payload and int(payload["key_dim"]) != self.key_dim:
             raise ValueError("决策网络 key_dim 与当前配置不一致")
         self.policy.load_state_dict(payload["policy"])

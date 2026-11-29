@@ -1524,11 +1524,14 @@ class GammaController:
         }
 
     def load_state_dict(self, payload: dict) -> None:
-        from training.transfer_policy import POLICY_KIND
+        from training.transfer_policy import COMPATIBLE_POLICY_KINDS, POLICY_KIND
 
         kind = payload.get("kind")
-        if kind != POLICY_KIND or "policy_state" not in payload:
-            raise ValueError(f"决策权重须为 {POLICY_KIND}，请用五模块条件化协议重新训练")
+        if kind not in COMPATIBLE_POLICY_KINDS or "policy_state" not in payload:
+            raise ValueError(
+                f"决策权重须为 {sorted(COMPATIBLE_POLICY_KINDS)} 之一（当前写盘 {POLICY_KIND}），"
+                "请用五模块条件化协议重新训练"
+            )
         if payload.get("modules") and list(payload["modules"]) != list(MODULES):
             raise ValueError(
                 f"决策网络模块是 {payload['modules']}，当前协议需要 {list(MODULES)}"
@@ -1914,6 +1917,114 @@ def query_total_packed_grads(
     if device.type == "cuda":
         torch.cuda.empty_cache()
     return total_loss / scale, query_grads, packed_query
+
+
+def query_parts_packed_grads(
+    detector,
+    records,
+    device,
+    settings: dict,
+    layouts: dict,
+    parts: tuple[str, ...] | list[str],
+) -> dict[str, torch.Tensor]:
+    """按损失分项反传并打包模块梯度；供 Backbone 等 AP 代理一阶标签。"""
+    from training.fomaml_roi import live_detection_loss_parts
+    from training.theta0 import InsufficientEpisodeAnnotations
+    from training.transfer_policy import FO_PART_NAMES
+
+    import gc
+
+    cleaned = tuple(str(name) for name in parts)
+    if not cleaned:
+        raise ValueError("query_parts_packed_grads 需要至少一个分项")
+    unknown = set(cleaned) - FO_PART_NAMES
+    if unknown:
+        raise ValueError(f"未知损失分项：{sorted(unknown)}")
+    trainable = [parameter for parameter in detector.parameters() if parameter.requires_grad]
+    total_accum = [torch.zeros_like(parameter) for parameter in trainable]
+    used = 0
+    detector.train()
+    for record in records:
+        part_map = live_detection_loss_parts(
+            detector, record, device, settings["loss"], settings["where_loss_weight"], settings["ignore_iou"],
+        )
+        selected = None
+        for name in cleaned:
+            term = part_map[name]
+            selected = term if selected is None else selected + term
+        grads = torch.autograd.grad(selected, trainable, allow_unused=True)
+        for slot, grad in zip(total_accum, grads):
+            if grad is not None:
+                slot.add_(grad.detach())
+        used += 1
+        del part_map, selected, grads
+        gc.collect()
+    if used == 0:
+        raise InsufficientEpisodeAnnotations("Support 或 Query 没有可用的检测监督")
+    scale = float(used)
+    query_grads = [grad / scale for grad in total_accum]
+    packed = {
+        module: _pack_module_grad(detector, query_grads, module, layouts[module]) for module in MODULES
+    }
+    detector.zero_grad(set_to_none=True)
+    detector.eval()
+    del total_accum, query_grads
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return packed
+
+
+def refuse_inject_plan(plan: dict, reason: str) -> None:
+    """正式注入否决：清 named / z，保留候选供日志。"""
+    plan["inject"] = False
+    plan["named"] = {}
+    plan["z_hard"] = 0.0
+    plan["null_decision"] = "null"
+    plan["applied_borrow_l2"] = 0.0
+    plan["borrow_over_step"] = 0.0
+    weights = list(plan.get("card_weight_list") or [])
+    plan["effective_card_weights"] = [0.0 for _ in weights]
+    plan["utility_reject"] = str(reason)
+    plan["parts_gate_refused"] = True
+
+
+def gate_inject_by_parts_fo(
+    plans: list[dict],
+    parts_grads: dict[str, torch.Tensor],
+    *,
+    label_parts: dict[str, tuple[str, ...]],
+    deadzone: float = 5e-4,
+) -> list[str]:
+    """对配置了分项标签的模块：若分项一阶 Û≤deadzone 则拒借。
+
+    Û = −⟨g_parts, z·ρ·step·mix⟩。用于拦住「全损失变好、定位/排序代理变差」的 Backbone。
+    """
+    refused = []
+    deadzone = float(deadzone)
+    for plan in plans:
+        module = plan["module"]
+        parts = label_parts.get(module)
+        if not parts or not plan.get("inject"):
+            continue
+        mix = plan.get("vector")
+        if mix is None or module not in parts_grads:
+            continue
+        g_q = parts_grads[module].detach().float().reshape(-1)
+        mix_flat = mix.detach().float().reshape(-1)
+        if int(mix_flat.numel()) != int(g_q.numel()):
+            raise AssertionError(f"{module} 分项梯度与 mix 维度不一致")
+        step = float(plan.get("support_step_l2") or plan.get("alpha_grad_l2") or 0.0)
+        rho = plan.get("rho")
+        rho_v = float(rho.detach()) if torch.is_tensor(rho) else float(rho or 0.0)
+        z = float(plan.get("z_hard") or 0.0)
+        utility = -float(torch.dot(g_q, mix_flat)) * z * rho_v * step
+        plan["fo_parts_utility"] = utility
+        plan["fo_parts_names"] = list(parts)
+        if utility <= deadzone:
+            refuse_inject_plan(plan, "parts_fo_nonpositive")
+            refused.append(module)
+    return refused
 
 
 def gate_borrow_by_support(plans: list[dict], module_grads: dict[str, torch.Tensor]) -> None:
@@ -2912,6 +3023,28 @@ def retrieval_fomaml_step(
             )
     retrieval_seconds = perf_counter() - started
     gate_borrow_by_support(plans, gate_grads)
+    parts_gate_refused: list[str] = []
+    if (
+        allow_borrow
+        and bool(getattr(controller.policy, "fo_inject_parts_gate", False))
+        and dict(getattr(controller.policy, "fo_label_parts", {}) or {})
+    ):
+        label_parts = dict(controller.policy.fo_label_parts)
+        needed = set()
+        for module, parts in label_parts.items():
+            plan = next((row for row in plans if row["module"] == module and row.get("inject")), None)
+            if plan is not None:
+                needed.update(parts)
+        if needed:
+            parts_grads = query_parts_packed_grads(
+                detector, query_records, device, settings, bank["layouts"], sorted(needed),
+            )
+            parts_gate_refused = gate_inject_by_parts_fo(
+                plans, parts_grads,
+                label_parts=label_parts,
+                deadzone=float(controller.policy.fo_gate_deadzone),
+            )
+            del parts_grads
     snapshot = _state_snapshot(detector)
     before = _parameter_snapshot(detector)
     borrow = {}
@@ -2967,6 +3100,23 @@ def retrieval_fomaml_step(
         if probes:
             rho_ref = float(probes[0])
         attach_dense_first_order_labels(plans, packed_null_query, rho_ref=rho_ref)
+        # Backbone 等：用分项梯度覆盖稠密标签，使 gate/listwise 对齐 AP 代理而非全损失。
+        label_parts = dict(getattr(controller.policy, "fo_label_parts", {}) or {})
+        if label_parts:
+            needed = {part for parts in label_parts.values() for part in parts}
+            parts_grads = query_parts_packed_grads(
+                detector, query_records, device, settings, bank["layouts"], sorted(needed),
+            )
+            for plan in plans:
+                module = plan["module"]
+                parts = label_parts.get(module)
+                if not parts:
+                    continue
+                attach_dense_first_order_labels(
+                    [plan], {module: parts_grads[module]}, rho_ref=rho_ref,
+                )
+                plan["fo_label_parts"] = list(parts)
+            del parts_grads
         del packed_null_query
     outer_parts["null"] = perf_counter() - part_t
     utility = float(loss_null - loss_borrow)
@@ -3120,6 +3270,7 @@ def retrieval_fomaml_step(
         "loo_modules": list(loo_modules),
         "loo_kinds": loo_kinds,
         "force_closed": list(force_closed),
+        "parts_gate_refused": list(parts_gate_refused),
         "rho_probe": rho_probe,
         "card_probe": card_probe,
         "sign_agreement": proxy.get("sign_agreement"),

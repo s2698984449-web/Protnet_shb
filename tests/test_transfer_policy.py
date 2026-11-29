@@ -89,7 +89,10 @@ def _pad_inputs(controller, *, task_key, module="Backbone", upstream=None):
 
 class TransferPolicyTest(unittest.TestCase):
     def test_policy_kind_rejects_old(self):
-        self.assertEqual(POLICY_KIND, "conditional_transfer_v53")
+        from training.transfer_policy import COMPATIBLE_POLICY_KINDS
+
+        self.assertEqual(POLICY_KIND, "conditional_transfer_v54")
+        self.assertIn("conditional_transfer_v53", COMPATIBLE_POLICY_KINDS)
         controller = GammaController()
         self.assertEqual(controller.state_dict()["kind"], POLICY_KIND)
         with self.assertRaises(ValueError):
@@ -289,6 +292,16 @@ class TransferPolicyTest(unittest.TestCase):
         self.assertAlmostEqual(float(controller.policy.fo_borrow_rate_min), 0.20, places=5)
         self.assertAlmostEqual(float(controller.policy.fo_borrow_rate_max), 0.95, places=5)
         self.assertAlmostEqual(float(controller.policy.fo_null_sign_scale), 0.0, places=5)
+        self.assertEqual(
+            controller.policy.fo_label_parts.get("Backbone"),
+            ("ranking", "hard_negative", "localization"),
+        )
+        self.assertTrue(controller.policy.fo_inject_parts_gate)
+        self.assertEqual(
+            controller.policy.fo_parts_for("Backbone"),
+            ("ranking", "hard_negative", "localization"),
+        )
+        self.assertIsNone(controller.policy.fo_parts_for("Where"))
         self.assertEqual(int(controller.policy.policy.align_dim), ALIGN_FEATURE_DIM)
         self.assertFalse(controller.policy.ap_utility_enabled)
         self.assertEqual(int(controller.policy.ap_utility_every_n_steps), 0)
@@ -444,6 +457,52 @@ class TransferPolicyTest(unittest.TestCase):
         self.assertFalse(disagree["agree"])
         noisy = utility_ap_sign_agreement(0.001, 0.05, eps_u=0.01)
         self.assertFalse(noisy["comparable"])
+
+    def test_parts_fo_inject_gate_refuses_nonpositive(self):
+        from training.experience_bank import gate_inject_by_parts_fo
+
+        mix = torch.ones(4)
+        # g 与 mix 同向 → Û=−⟨g,mix⟩·z·ρ·step < 0 → 拒借
+        grads = {"Backbone": torch.ones(4)}
+        plan = {
+            "module": "Backbone",
+            "inject": True,
+            "named": {"backbone.weight": torch.tensor(1.0)},
+            "vector": mix,
+            "z_hard": 1.0,
+            "rho": torch.tensor(0.2),
+            "support_step_l2": 1.0,
+            "card_weight_list": [0.5, 0.5],
+        }
+        refused = gate_inject_by_parts_fo(
+            [plan], grads,
+            label_parts={"Backbone": ("ranking", "hard_negative", "localization")},
+            deadzone=5e-4,
+        )
+        self.assertEqual(refused, ["Backbone"])
+        self.assertFalse(plan["inject"])
+        self.assertEqual(plan["utility_reject"], "parts_fo_nonpositive")
+        self.assertLess(float(plan["fo_parts_utility"]), 0.0)
+
+        # g 与 mix 反向 → Û>0 → 保留
+        keep = {
+            "module": "Backbone",
+            "inject": True,
+            "named": {"backbone.weight": torch.tensor(1.0)},
+            "vector": mix,
+            "z_hard": 1.0,
+            "rho": torch.tensor(0.2),
+            "support_step_l2": 1.0,
+            "card_weight_list": [1.0],
+        }
+        refused2 = gate_inject_by_parts_fo(
+            [keep], {"Backbone": -torch.ones(4)},
+            label_parts={"Backbone": ("ranking", "localization")},
+            deadzone=5e-4,
+        )
+        self.assertEqual(refused2, [])
+        self.assertTrue(keep["inject"])
+        self.assertGreater(float(keep["fo_parts_utility"]), 0.0)
 
 
 if __name__ == "__main__":

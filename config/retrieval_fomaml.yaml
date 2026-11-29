@@ -16,7 +16,7 @@ trim_sketch_dim: 8192
 trim_splits: 3
 trim_calibration_min_members: 8
 min_members_for_ties: 5
-# 条件化迁移 v5.3：v5.2 + Support/Query 一阶对齐特征与稠密标签（默认只日志）。
+# 条件化迁移 v5.4：v5.3 + Backbone 分项一阶标签 / 注入否决。
 rho_max: 0.3
 utility_prior_count: 8
 # 正式留出：硬门控。禁止靠扫阈值主改进。
@@ -64,6 +64,11 @@ first_order:
   # 每轮 Borrow 率（模块决策 Borrow/(Borrow+Null)）越界则早停。
   borrow_rate_min: 0.20
   borrow_rate_max: 0.95
+  # v5.4：Backbone 全损失一阶常「损失↓AP↓」；改用更贴近 AP 的分项作标签。
+  label_parts:
+    Backbone: [ranking, hard_negative, localization]
+  # 注入前：上述模块若分项一阶 U≤deadzone 则拒借（训练/留出共用）。
+  inject_parts_gate: true
 ap_utility:
   # 默认隔离：不进主决策损失；every_n=0 关闭训练步。符号一致率留给 Meta-Val/诊断。
   enabled: false

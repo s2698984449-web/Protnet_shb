@@ -151,4 +151,5 @@ B0-V3 已完成正式训练并作为后续模块对照，三域性能差距记�
 | 条件化迁移 v5.2 Null 校准 / 卡锐化 | `POLICY_KIND=conditional_transfer_v52`；`null_sign_policy_loss`；`card_temperature`/`card_pair_loss_weight`；`tests/test_transfer_policy.py` | 2026-11-27。针对留出 null_p≈0.49 全注入；不重建经验库。正式 run-name：`fold0-fomaml-conditional-v52-e10`。**已被 v5.3 取代** |
 | 条件化迁移 v5.3 一阶对齐 / 日志闸门 | `POLICY_KIND=conditional_transfer_v53`；`first_order.*`；`card_support_align_features`；`attach_dense_first_order_labels`；`first_order_gate_report`；监督默认关 | 2026-11-28。不重建经验库；先 1 epoch 日志闸门 `fold0-fomaml-conditional-v53-e1-loggate` |
 | v5.3 模块白名单一阶监督 | `supervise_modules`；`corr_min_cards`；`fo_supervises` | 2026-11-28。闸门后仅 Backbone/RoiFeature 开稠密监督；正式 `fold0-fomaml-conditional-v53-e10` |
+| 条件化迁移 v5.4 Backbone 分项一阶/注入否决 | POLICY_KIND=conditional_transfer_v54；irst_order.label_parts/inject_parts_gate；query_parts_packed_grads；gate_inject_by_parts_fo；兼容加载 v53 | 2026-11-29。消融定位 BB 损失↓AP↓；正式 run-name：old0-fomaml-conditional-v54-e10 |
 
