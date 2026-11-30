@@ -18,11 +18,9 @@ import torch.nn.functional as F
 from training.retrieval_memory import MODULES, load_retrieval_config
 
 _EPS = 1e-12
-POLICY_KIND = "conditional_transfer_v55"
-# 网络结构自 v53 未变：留出可加载旧决策权重；新训写 v55。
-COMPATIBLE_POLICY_KINDS = frozenset({
-    "conditional_transfer_v53", "conditional_transfer_v54", "conditional_transfer_v55",
-})
+POLICY_KIND = "conditional_transfer_v56"
+# v5.6 升级为低维归一化标量直通 + 压缩上下文架构，与旧权重形状不兼容，新训写 v56。
+COMPATIBLE_POLICY_KINDS = frozenset({"conditional_transfer_v56"})
 UTILITY_FEATURE_DIM = 4  # mean, std, log1p(count), neg_rate
 # cos(g,d), ⟨g,d⟩/‖g‖, ‖d_⊥‖/‖d‖, log‖d‖, log‖g‖
 ALIGN_FEATURE_DIM = 5
@@ -185,15 +183,15 @@ def aggregate_align_features(align: torch.Tensor, mask: torch.Tensor) -> torch.T
     return torch.cat([valid.mean(dim=0), valid.max(dim=0).values], dim=0)
 
 
-def _zero_new_input_columns(linear: nn.Linear, old_in_dim: int) -> None:
-    """新输入列零初始化，避免一上来扰动旧特征通路。"""
-    with torch.no_grad():
-        if int(linear.weight.shape[1]) > int(old_in_dim):
-            linear.weight[:, int(old_in_dim) :].zero_()
+    return torch.cat([mean, peak], dim=0)
 
 
 class ConditionalTransferMLP(nn.Module):
-    """共享主干 + 模块嵌入；输出选卡 logits、独立 Null logit、标量 ρ。"""
+    """低维归一化标量直通 + 压缩上下文；输出选卡 logits、独立 Null logit、标量 ρ。
+
+    v5.6：把 64 维 key 与 272 维 upstream 先压到 16 维并 LayerNorm，
+    让 12 维每卡核心标量（sim/norm/diff/util/align）和 17 维门控摘要不再被高维噪声淹没。
+    """
 
     def __init__(self, key_dim: int = 64, hidden: int = 128, max_candidates: int = 4):
         super().__init__()
@@ -202,29 +200,51 @@ class ConditionalTransferMLP(nn.Module):
         self.utility_dim = UTILITY_FEATURE_DIM
         self.align_dim = ALIGN_FEATURE_DIM
         self.upstream_dim = upstream_state_dim(self.key_dim)
-        self.module_emb = nn.Embedding(len(MODULES), 16)
-        # 旧列：key+emb+sim+norm+diff+util+upstream；新列：align[5]
-        self._trunk_old_in = self.key_dim + 16 + 2 + 1 + self.utility_dim + self.upstream_dim
-        in_dim = self._trunk_old_in + self.align_dim
+        self.scalar_dim = 3 + self.utility_dim + self.align_dim  # sim, norm, diff, util[4], align[5] = 12
+        self.summary_dim = 3 + self.utility_dim + self.align_dim * 2  # sim_max/mean, diff_min, util_mean, align_mean/max = 17
+        self.ctx_dim = 16
+        self.module_emb = nn.Embedding(len(MODULES), self.ctx_dim)
+        self.key_proj = nn.Sequential(
+            nn.Linear(self.key_dim, self.ctx_dim),
+            nn.LayerNorm(self.ctx_dim),
+            nn.ReLU(inplace=True),
+        )
+        self.upstream_proj = nn.Sequential(
+            nn.Linear(self.upstream_dim, self.ctx_dim),
+            nn.LayerNorm(self.ctx_dim),
+            nn.ReLU(inplace=True),
+        )
+        self.scalar_norm = nn.LayerNorm(self.scalar_dim)
+        self.summary_norm = nn.LayerNorm(self.summary_dim)
+        in_dim = self.scalar_dim + self.ctx_dim * 3  # 12 + 48 = 60
         self.trunk = nn.Sequential(
             nn.Linear(in_dim, hidden),
+            nn.LayerNorm(hidden),
             nn.ReLU(inplace=True),
             nn.Linear(hidden, hidden),
+            nn.LayerNorm(hidden),
             nn.ReLU(inplace=True),
         )
         self.score_head = nn.Linear(hidden, 1)
-        self.rho_head = nn.Linear(hidden, 1)
-        # Null：mask-mean 隐状态 + task∥module∥upstream∥(align_mean∥align_max)
-        self._null_old_in = self.key_dim + 16 + self.upstream_dim
-        null_direct_dim = self._null_old_in + self.align_dim * 2
+        # Null 与 ρ 均直连归一化后的门控标量摘要，避免退化成与任务无关的常数偏置。
+        null_direct_dim = self.summary_dim + self.ctx_dim * 3  # 17 + 48 = 65
         self.null_direct = nn.Sequential(
             nn.Linear(null_direct_dim, hidden),
+            nn.LayerNorm(hidden),
             nn.ReLU(inplace=True),
         )
-        self.null_fuse = nn.Linear(hidden * 2, hidden)
+        self.null_fuse = nn.Sequential(
+            nn.Linear(hidden * 2, hidden),
+            nn.LayerNorm(hidden),
+            nn.ReLU(inplace=True),
+        )
         self.null_head = nn.Linear(hidden, 1)
-        _zero_new_input_columns(self.trunk[0], self._trunk_old_in)
-        _zero_new_input_columns(self.null_direct[0], self._null_old_in)
+        self.rho_fuse = nn.Sequential(
+            nn.Linear(hidden + self.summary_dim, hidden),
+            nn.LayerNorm(hidden),
+            nn.ReLU(inplace=True),
+        )
+        self.rho_head = nn.Linear(hidden, 1)
 
     def _fit_key(self, key: torch.Tensor) -> torch.Tensor:
         key = key.detach().float().reshape(-1)
@@ -277,18 +297,20 @@ class ConditionalTransferMLP(nn.Module):
             raise ValueError("候选效用特征形状必须是 [K, 4]")
         if int(align.shape[0]) != self.max_candidates or int(align.shape[-1]) != self.align_dim:
             raise ValueError(f"候选对齐特征形状必须是 [K, {self.align_dim}]")
+        key_ctx = self.key_proj(key)
+        up_ctx = self.upstream_proj(upstream)
+        shared_ctx = torch.cat([key_ctx, emb, up_ctx], dim=0)
         scores = []
         pooled = []
         for index in range(self.max_candidates):
-            features = torch.cat(
+            scalars = self.scalar_norm(torch.cat(
                 [
-                    key, emb,
                     sims[index].reshape(1), norms[index].reshape(1), diffs[index].reshape(1),
-                    utilities[index].reshape(-1), upstream, align[index].reshape(-1),
+                    utilities[index].reshape(-1), align[index].reshape(-1),
                 ],
                 dim=0,
-            )
-            hidden = self.trunk(features)
+            ))
+            hidden = self.trunk(torch.cat([scalars, shared_ctx], dim=0))
             pooled.append(hidden)
             logit = self.score_head(hidden).reshape(())
             if not bool(mask[index]):
@@ -301,11 +323,26 @@ class ConditionalTransferMLP(nn.Module):
         cand_context = (stacked * mask_f).sum(dim=0) / mask_sum
         if int(mask.sum()) == 0:
             cand_context = torch.zeros_like(cand_context)
+            sim_max = sims.new_zeros(1)
+            sim_mean = sims.new_zeros(1)
+            diff_min = diffs.new_zeros(1)
+            util_mean = utilities.new_zeros(self.utility_dim)
+        else:
+            valid_sims = sims[mask]
+            valid_diffs = diffs[mask]
+            sim_max = valid_sims.max().reshape(1)
+            sim_mean = valid_sims.mean().reshape(1)
+            diff_min = valid_diffs.min().reshape(1)
+            util_mean = utilities[mask].mean(dim=0)
         align_agg = aggregate_align_features(align, mask)
-        direct = self.null_direct(torch.cat([key, emb, upstream, align_agg], dim=0))
-        null_context = F.relu(self.null_fuse(torch.cat([cand_context, direct], dim=0)))
+        gate_summary = self.summary_norm(
+            torch.cat([sim_max, sim_mean, diff_min, util_mean, align_agg], dim=0)
+        )
+        direct = self.null_direct(torch.cat([gate_summary, shared_ctx], dim=0))
+        null_context = self.null_fuse(torch.cat([cand_context, direct], dim=0))
         null_logit = self.null_head(null_context).reshape(())
-        rho_raw = self.rho_head(cand_context).reshape(())
+        rho_context = self.rho_fuse(torch.cat([cand_context, gate_summary], dim=0))
+        rho_raw = self.rho_head(rho_context).reshape(())
         return card_logits, null_logit, rho_raw
 
 
@@ -383,6 +420,18 @@ class TransferPolicyController:
         self.rho_max = float(config.get("rho_max", 0.3))
         if not 0 < self.rho_max <= 1:
             raise ValueError("ρ 上限必须在 (0, 1]")
+        raw_rho_map = config.get("rho_max_by_module") or {}
+        if not isinstance(raw_rho_map, dict):
+            raise ValueError("rho_max_by_module 须为 {module: float}")
+        self.rho_max_by_module: dict[str, float] = {module: self.rho_max for module in MODULES}
+        for module, value in raw_rho_map.items():
+            name = str(module)
+            if name not in MODULES:
+                raise ValueError(f"rho_max_by_module 含未知模块：{name}")
+            cap = float(value)
+            if not 0.0 < cap <= 1.0:
+                raise ValueError(f"rho_max_by_module[{name}] 必须在 (0, 1]，收到 {cap}")
+            self.rho_max_by_module[name] = cap
         self.utility_prior_count = float(config.get("utility_prior_count", 8.0))
         self.null_eval_threshold = float(config.get("null_eval_threshold", 0.5))
         self.key_dim = int(config.get("pca_dim", 64))
@@ -550,17 +599,33 @@ class TransferPolicyController:
             self._loo_cursor += 1
         return chosen
 
-    def next_rho_probe(self) -> float | None:
-        """轮换一档 ρ 探针；无配置则跳过。"""
+    def rho_max_for(self, module: str | None = None) -> float:
+        if module is None:
+            return float(self.rho_max)
+        return float(self.rho_max_by_module.get(str(module), self.rho_max))
+
+    def rho_probes_for(self, module: str | None = None) -> list[float]:
+        """按模块 ρ 上限返回探针档；若全局档超出该模块上限则按比例缩放 3 档。"""
+        cap = self.rho_max_for(module)
         if not self.rho_probes:
+            return []
+        valid = [float(v) for v in self.rho_probes if float(v) <= cap + 1e-8]
+        if len(valid) >= 2:
+            return valid
+        return [round(cap * ratio, 4) for ratio in (0.35, 0.70, 1.0)]
+
+    def next_rho_probe(self, module: str | None = None) -> float | None:
+        """轮换一档 ρ 探针；无配置则跳过。"""
+        values = self.rho_probes_for(module)
+        if not values:
             return None
-        value = float(self.rho_probes[self._rho_probe_cursor % len(self.rho_probes)])
+        value = float(values[self._rho_probe_cursor % len(values)])
         self._rho_probe_cursor += 1
         return value
 
-    def rho_probe_pairs(self) -> list[tuple[float, float]]:
-        """同任务配对：(0.1,0.2)、(0.2,0.3)、(0.1,0.3)。"""
-        values = list(self.rho_probes)
+    def rho_probe_pairs(self, module: str | None = None) -> list[tuple[float, float]]:
+        """同任务配对：(0.1,0.2)、(0.2,0.3)、(0.1,0.3)（或按模块上限缩放的 3 档）。"""
+        values = self.rho_probes_for(module)
         if len(values) < 2:
             return []
         pairs: list[tuple[float, float]] = []
@@ -576,12 +641,13 @@ class TransferPolicyController:
                 ordered.append(pair)
         return ordered
 
-    def next_rho_pair(self) -> tuple[float, float] | None:
+    def next_rho_pair(self, module: str | None = None) -> tuple[float, float] | None:
         """轮换一对 ρ；不足两档则退回单档 (ρ, None 用单探针路径)。"""
-        if not self.rho_pairwise or len(self.rho_probes) < 2:
-            single = self.next_rho_probe()
+        values = self.rho_probes_for(module)
+        if not self.rho_pairwise or len(values) < 2:
+            single = self.next_rho_probe(module)
             return None if single is None else (float(single), float(single))
-        pairs = self.rho_probe_pairs()
+        pairs = self.rho_probe_pairs(module)
         if not pairs:
             return None
         pair = pairs[self._rho_pair_cursor % len(pairs)]
@@ -618,6 +684,7 @@ class TransferPolicyController:
             "optimizer": self.optimizer.state_dict(),
             "policy_optimizer_state": self.optimizer.state_dict(),
             "rho_max": self.rho_max,
+            "rho_max_by_module": {module: float(value) for module, value in self.rho_max_by_module.items()},
             "key_dim": self.key_dim,
             "loo_cursor": int(self._loo_cursor),
             "rho_probe_cursor": int(self._rho_probe_cursor),
@@ -644,6 +711,10 @@ class TransferPolicyController:
             self.optimizer.load_state_dict(opt_state)
         if "rho_max" in payload:
             self.rho_max = float(payload["rho_max"])
+        if isinstance(payload.get("rho_max_by_module"), dict):
+            for module, value in payload["rho_max_by_module"].items():
+                if module in self.rho_max_by_module:
+                    self.rho_max_by_module[module] = float(value)
         if "loo_cursor" in payload:
             self._loo_cursor = int(payload["loo_cursor"])
         if "rho_probe_cursor" in payload:
@@ -659,8 +730,7 @@ class TransferPolicyController:
                 self._exact_gate_counts[module] = [int(value[0]), int(value[1])]
 
     def effective_rho(self, raw: torch.Tensor, module: str) -> torch.Tensor:
-        del module
-        return self.rho_max * torch.sigmoid(raw)
+        return self.rho_max_for(module) * torch.sigmoid(raw)
 
 
 def pad_candidates(

@@ -1239,11 +1239,22 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
 
     if resume_state is None:
         write_resume(1, 0, False)
+    base_outer_lr = float(meta["outer_lr"])
+    outer_lr_min_ratio = float(meta.get("outer_lr_min_ratio", 1.0))
+    effective_patience = max(patience, 3) if (retrieval_val and patience > 0) else patience
     for epoch in range(1, meta["epochs"] + 1):
             if cursor["status"] == "finalize":
                 break
             if epoch < cursor["epoch"]:
                 continue
+            if int(meta["epochs"]) > 1 and 0.0 < outer_lr_min_ratio < 1.0:
+                from math import cos, pi
+                progress = float(epoch - 1) / float(int(meta["epochs"]) - 1)
+                factor = outer_lr_min_ratio + 0.5 * (1.0 - outer_lr_min_ratio) * (1.0 + cos(pi * progress))
+                current_outer_lr = base_outer_lr * factor
+                for group in optimizer.param_groups:
+                    group["lr"] = current_outer_lr
+                print(f"FOMAML epoch={epoch} outer_lr={current_outer_lr:.6f}", flush=True)
             order = list(episodes)
             random.Random(seed + epoch).shuffle(order)
             if cursor["pending_close"] and epoch == cursor["epoch"]:
@@ -1708,10 +1719,13 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                         run_dir / "val_best.pt", val_tracker["state"], provenance, epoch, ap50, "meta_val_ap50",
                         extras or None,
                     )
-            if patience > 0 and stall >= patience:
+            if effective_patience > 0 and stall >= effective_patience:
                 result["early_stopped"] = True
                 stopped_epoch = epoch
-                print(f"FOMAML 早停于第 {epoch} 轮，恢复第 {best_epoch} 轮权重", flush=True)
+                print(
+                    f"FOMAML 早停于第 {epoch} 轮（patience={effective_patience}），恢复第 {best_epoch} 轮权重",
+                    flush=True,
+                )
                 write_resume(epoch, len(order), False, status="finalize")
                 break
             write_resume(epoch + 1, 0, False)

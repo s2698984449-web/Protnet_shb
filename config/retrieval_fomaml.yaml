@@ -18,6 +18,13 @@ trim_calibration_min_members: 8
 min_members_for_ties: 5
 # 条件化迁移 v5.4：v5.3 + Backbone 分项一阶标签 / 注入否决。
 rho_max: 0.3
+# v5.6：Backbone 梯度范数最大且经 FPN 级联放大（消融 6/6 有害），单独收紧 ρ 上限防 AP75 回撤。
+rho_max_by_module:
+  Backbone: 0.12
+  Where: 0.30
+  RoiFeature: 0.25
+  Box: 0.30
+  Class: 0.30
 utility_prior_count: 8
 # 正式留出：硬门控。禁止靠扫阈值主改进。
 null_eval_threshold: 0.5
@@ -54,8 +61,8 @@ first_order:
   # corr(cos,u) 仅当有效卡数 ≥ 该值才记，避免 K=2 时 Pearson 退化成 ±1。
   corr_min_cards: 3
   card_loss_weight: 0.1
-  # 稠密一阶门控只作辅助，且仅作用于 gate_loss_modules（全损失一阶几乎恒「应借」）。
-  gate_loss_weight: 0.1
+  # v5.6：门控完全交给 exact_gate（已含分项精确差），关闭偏正的一阶门控避免拉偏 null_logit。
+  gate_loss_weight: 0.0
   gate_loss_modules: [Backbone]
   listwise_tau: 0.1
   # |max_u|≤该值跳过；BB/Roi |Û| 中位约 1e-3，避免噪声符号。
@@ -74,7 +81,7 @@ first_order:
 # label_parts 中的模块用分项损失算同一反事实差；跨步按模块正负频次再平衡。
 exact_gate:
   enabled: true
-  loss_weight: 1.0
+  loss_weight: 2.0
   deadzone: 0.0001
   max_class_weight: 4.0
 ap_utility:
@@ -83,7 +90,8 @@ ap_utility:
   every_n_steps: 0
   hidden: 64
 policy_hidden: 128
-policy_adam_lr: 0.001
+# v5.6：配合低维归一化双路架构，在 θ 黄金窗口（前 3-6 轮）内加速 ψ 门控收敛。
+policy_adam_lr: 0.003
 feature_dim: 256
 geometry_dim: 6
 cluster_seed: 20261124

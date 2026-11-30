@@ -5,10 +5,13 @@ training:
   inner_steps: 1
   inner_lr: 0.01
   outer_lr: 0.001
+  # v5.6：余弦衰减到 20%，缓解 θ 后半程过拟合源族，给 ψ 留出收敛窗口。
+  outer_lr_min_ratio: 0.2
   outer_momentum: 0.9
   log_every_steps: 10
   num_workers: 0
-  early_stopping_patience: 1
+  # Meta-Val 10 条存在单轮波动，patience=1 会在第 3 轮误杀 ψ 收敛；放宽至 3。
+  early_stopping_patience: 3
   early_stopping_min_delta: 0.0
   # 正式训练写完 last.pt 后，用同一折监督权重做留出。运行名是「训练名-holdout」。
   holdout_after_train: true

@@ -1,0 +1,2 @@
+# 冻结产物按磁盘字节哈希校验配置；Windows 上必须保持 LF，否则 episode/split 校验失败。
+config/*.yaml text eol=lf

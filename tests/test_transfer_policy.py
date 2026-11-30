@@ -91,9 +91,8 @@ class TransferPolicyTest(unittest.TestCase):
     def test_policy_kind_rejects_old(self):
         from training.transfer_policy import COMPATIBLE_POLICY_KINDS
 
-        self.assertEqual(POLICY_KIND, "conditional_transfer_v55")
-        self.assertIn("conditional_transfer_v53", COMPATIBLE_POLICY_KINDS)
-        self.assertIn("conditional_transfer_v54", COMPATIBLE_POLICY_KINDS)
+        self.assertEqual(POLICY_KIND, "conditional_transfer_v56")
+        self.assertEqual(COMPATIBLE_POLICY_KINDS, frozenset({"conditional_transfer_v56"}))
         controller = GammaController()
         self.assertEqual(controller.state_dict()["kind"], POLICY_KIND)
         with self.assertRaises(ValueError):
@@ -300,7 +299,11 @@ class TransferPolicyTest(unittest.TestCase):
         self.assertFalse(controller.policy.fo_inject_parts_gate)
         self.assertEqual(controller.policy.fo_gate_loss_modules, {"Backbone"})
         self.assertTrue(controller.policy.exact_gate_enabled)
-        self.assertAlmostEqual(float(controller.policy.exact_gate_loss_weight), 1.0, places=5)
+        self.assertAlmostEqual(float(controller.policy.exact_gate_loss_weight), 2.0, places=5)
+        self.assertAlmostEqual(float(controller.policy.fo_gate_loss_weight), 0.0, places=5)
+        self.assertAlmostEqual(float(controller.policy.rho_max_for("Backbone")), 0.12, places=5)
+        self.assertAlmostEqual(float(controller.policy.rho_max_for("Where")), 0.30, places=5)
+        self.assertAlmostEqual(float(controller.policy.rho_max_for("RoiFeature")), 0.25, places=5)
         self.assertAlmostEqual(float(controller.policy.exact_gate_deadzone), 0.0001, places=6)
         self.assertEqual(
             controller.policy.fo_parts_for("Backbone"),
@@ -323,14 +326,44 @@ class TransferPolicyTest(unittest.TestCase):
         self.assertAlmostEqual(float(feats[0]), float(1.0 / (2.0 ** 0.5)), places=5)
         self.assertAlmostEqual(float(feats[2]), float(1.0 / (2.0 ** 0.5)), places=5)
 
-    def test_align_input_columns_zero_initialized(self):
+    def test_v56_scalar_summary_moves_null_and_rho(self):
+        """v5.6 双路归一化架构：改变 sim/align/utility 时 null_logit 与 rho_raw 立即产生区分，不再被零列锁死。"""
+        torch.manual_seed(7)
         controller = GammaController()
-        trunk = controller.policy.policy.trunk[0]
-        old = int(controller.policy.policy._trunk_old_in)
-        self.assertTrue(torch.all(trunk.weight[:, old:] == 0).item())
-        null_in = controller.policy.policy.null_direct[0]
-        null_old = int(controller.policy.policy._null_old_in)
-        self.assertTrue(torch.all(null_in.weight[:, null_old:] == 0).item())
+        k = controller.policy.max_candidates
+        key = torch.zeros(controller.policy.key_dim)
+        upstream = torch.zeros(controller.policy.policy.upstream_dim)
+        mask = torch.tensor([True, True, False, False])
+        norms = torch.tensor([1.0, 1.0, 0.0, 0.0])
+        diffs = torch.tensor([0.1, 0.2, 1.0, 1.0])
+        utils_good = torch.tensor([[0.8, 0.1, 2.0, 0.05], [0.6, 0.1, 2.0, 0.1], [0, 0, 0, 0], [0, 0, 0, 0]], dtype=torch.float32)
+        utils_bad = torch.tensor([[-0.8, 0.5, 2.0, 0.9], [-0.6, 0.5, 2.0, 0.85], [0, 0, 0, 0], [0, 0, 0, 0]], dtype=torch.float32)
+        align_good = torch.tensor([[-0.9, -0.8, 0.2, 0.0, -1.0], [-0.7, -0.6, 0.3, 0.0, -1.0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0]], dtype=torch.float32)
+        align_bad = torch.tensor([[0.9, 0.8, 0.2, 0.0, -1.0], [0.7, 0.6, 0.3, 0.0, -1.0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0]], dtype=torch.float32)
+        _, null_a, rho_a = controller.policy.policy(
+            key, torch.tensor([0.95, 0.90, 0.0, 0.0]), norms, diffs, utils_good, "Backbone", mask, upstream, align_good,
+        )
+        _, null_b, rho_b = controller.policy.policy(
+            key, torch.tensor([0.20, 0.15, 0.0, 0.0]), norms, diffs, utils_bad, "Backbone", mask, upstream, align_bad,
+        )
+        self.assertGreater(abs(float(null_a - null_b)), 1e-3)
+        self.assertGreater(abs(float(rho_a - rho_b)), 1e-3)
+
+    def test_rho_max_by_module_and_scaled_probes(self):
+        controller = GammaController()
+        raw = torch.tensor(20.0)
+        self.assertAlmostEqual(float(controller.policy.effective_rho(raw, "Backbone")), 0.12, places=4)
+        self.assertAlmostEqual(float(controller.policy.effective_rho(raw, "Where")), 0.30, places=4)
+        bb_probes = controller.policy.rho_probes_for("Backbone")
+        self.assertGreaterEqual(len(bb_probes), 2)
+        self.assertTrue(all(0.0 < v <= 0.12 + 1e-8 for v in bb_probes))
+        pair = controller.policy.next_rho_pair("Backbone")
+        self.assertIsNotNone(pair)
+        self.assertLessEqual(max(pair), 0.12 + 1e-8)
+        state = controller.state_dict()
+        fresh = GammaController()
+        fresh.load_state_dict(state)
+        self.assertAlmostEqual(float(fresh.policy.rho_max_for("Backbone")), 0.12, places=5)
 
     def test_first_order_listwise_and_gate_losses(self):
         from training.transfer_policy import epoch_borrow_rate
@@ -416,16 +449,16 @@ class TransferPolicyTest(unittest.TestCase):
             )
             return before, float(plan2["rho"].detach())
 
-        # 0.2 优于 0.1 → ρ 应上调
+        # Backbone rho_max=0.12，初始 ρ≈0.06；0.10 优于 0.04 → ρ 应上调
         before, after = _rho_after({
             "module": "Backbone", "pairwise": True,
-            "rho_a": 0.1, "utility_a": 0.03, "rho_b": 0.2, "utility_b": 0.08, "eps": 0.01,
+            "rho_a": 0.04, "utility_a": 0.03, "rho_b": 0.10, "utility_b": 0.08, "eps": 0.01,
         })
         self.assertGreater(after, before)
-        # 0.1 优于 0.2 → ρ 应下调（相对当前偏向更小档）
+        # 0.04 优于 0.10 → ρ 应下调
         before, after = _rho_after({
             "module": "Backbone", "pairwise": True,
-            "rho_a": 0.1, "utility_a": 0.08, "rho_b": 0.2, "utility_b": 0.03, "eps": 0.01,
+            "rho_a": 0.04, "utility_a": 0.08, "rho_b": 0.10, "utility_b": 0.03, "eps": 0.01,
         })
         self.assertLess(after, before)
 

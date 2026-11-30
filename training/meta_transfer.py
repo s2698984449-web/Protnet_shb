@@ -2053,6 +2053,49 @@ def _product_macro_ap50(rows: list[dict]) -> float:
     return float(sum(sum(values) / len(values) for values in by_product.values()) / len(by_product))
 
 
+def _prepare_retrieval_borrow(
+    detector,
+    snapshot: dict,
+    episode: dict,
+    keys: dict,
+    support,
+    bank: dict,
+    gamma,
+    alpha_values: dict[str, float],
+    threshold: float,
+    device,
+    settings: dict,
+    *,
+    support_grads: dict | None = None,
+) -> tuple[list[dict], dict, list[str], dict]:
+    """留出与 Meta-Val 共用的 Support 检索规划与注入组装（严格只读 Support）。"""
+    from training.experience_bank import (
+        gate_borrow_by_support, holdout_borrow_plan, support_packed_grads, support_parts_gate,
+    )
+
+    if support_grads is None:
+        support_grads = support_packed_grads(detector, support, device, settings, bank["layouts"])
+        detector.load_state_dict(snapshot, strict=True)
+        detector.eval()
+    step_l2 = {
+        module: float(alpha_values[module]) * float(torch.linalg.vector_norm(support_grads[module].reshape(-1)))
+        for module in alpha_values
+    }
+    plans = holdout_borrow_plan(
+        bank, episode, keys, gamma, support, step_l2=step_l2,
+        null_eval_threshold=threshold, support_grads=support_grads,
+    )
+    gate_borrow_by_support(plans, support_grads)
+    refused = support_parts_gate(detector, plans, support, gamma, device, settings, bank["layouts"])
+    detector.load_state_dict(snapshot, strict=True)
+    detector.eval()
+    borrow = {}
+    for plan in plans:
+        if plan["inject"]:
+            borrow.update(plan["named"])
+    return plans, borrow, refused, support_grads
+
+
 def retrieval_val_arms(
     detector,
     episodes: list[dict],
@@ -2073,10 +2116,7 @@ def retrieval_val_arms(
 
     只读 Support 做决策；θ、ψ、α、RNG 与阈值评估后全部恢复。
     """
-    from training.experience_bank import (
-        gate_borrow_by_support, holdout_borrow_plan, retrieval_support_adapt, support_packed_grads,
-        support_parts_gate, task_signature,
-    )
+    from training.experience_bank import retrieval_support_adapt, task_signature
     from training.theta0 import _capture_rng_state, _restore_rng_state
 
     if not episodes:
@@ -2119,23 +2159,12 @@ def retrieval_val_arms(
             if not allow_borrow:
                 continue
             keys = {name: signature["keys"][name] for name in ("Appearance", "Morphology", "Difference")}
-            support_grads = support_packed_grads(detector, support, device, settings, bank["layouts"])
-            _restore()
-            step_l2 = {
-                module: float(alpha_values[module]) * float(torch.linalg.vector_norm(support_grads[module].reshape(-1)))
-                for module in alpha_values
-            }
-            plans = holdout_borrow_plan(
-                bank, episode, keys, gamma, support, step_l2=step_l2,
-                null_eval_threshold=threshold_before, support_grads=support_grads,
+            plans, borrow, _refused, support_grads = _prepare_retrieval_borrow(
+                detector, snapshot, episode, keys, support, bank, gamma, alpha_values,
+                threshold_before, device, settings,
             )
-            gate_borrow_by_support(plans, support_grads)
-            support_parts_gate(detector, plans, support, gamma, device, settings, bank["layouts"])
-            _restore()
-            borrow = {}
             for plan in plans:
                 if plan["inject"]:
-                    borrow.update(plan["named"])
                     injected_counts[plan["module"]] = injected_counts.get(plan["module"], 0) + 1
             _seed(index)
             detector.train()
@@ -2349,26 +2378,12 @@ def run_retrieval_holdout(
             support_grads = support_packed_grads(detector, support, device, settings, bank["layouts"])
             query_grads = support_packed_grads(detector, query_records, device, settings, bank["layouts"])
             _restore(snapshot)
-            # B：检索借用
-            step_l2 = {
-                module: float(values[module]) * float(torch.linalg.vector_norm(support_grads[module].reshape(-1)))
-                for module in values
-            }
-            plans = holdout_borrow_plan(
-                bank, episode, keys, gamma, support, step_l2=step_l2,
-                null_eval_threshold=threshold, support_grads=support_grads,
+            # B：检索借用（与 Meta-Val 共用同一只读 Support 决策路径）
+            plans, borrow, parts_gate_refused, _ = _prepare_retrieval_borrow(
+                detector, snapshot, episode, keys, support, bank, gamma, values,
+                threshold, device, settings, support_grads=support_grads,
             )
-            gate_borrow_by_support(plans, support_grads)
             attach_first_order_ratio(plans, support_grads, query_grads, values)
-            # 注入否决只读 Support（与训练同一函数）；Query 只用于事后记账。
-            parts_gate_refused = support_parts_gate(
-                detector, plans, support, gamma, device, settings, bank["layouts"],
-            )
-            _restore(snapshot)
-            borrow = {}
-            for plan in plans:
-                if plan["inject"]:
-                    borrow.update(plan["named"])
             _seed_episode(index)
             detector.train()
             retrieval_support_adapt(detector, support, device, settings, values, borrow)
