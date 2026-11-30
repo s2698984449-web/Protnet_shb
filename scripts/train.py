@@ -60,6 +60,14 @@ def main() -> None:
         "--no-borrow", action="store_true",
         help="公平 K1 对照：同一检索训练流程但从不注入，选模用 Meta-Val K1 AP50",
     )
+    fomaml.add_argument(
+        "--freeze-theta", action="store_true",
+        help="两阶段解耦模式：冻结共享底座 θ 与 α，静止经验库并专训条件化决策网络 ψ",
+    )
+    fomaml.add_argument(
+        "--init-checkpoint", type=Path, default=None,
+        help="可选，用已训练好的 FOMAML 底座权重（如 noborrow 的 query_best.pt）初始化检测器",
+    )
     fomaml.add_argument("--val-max-episodes", type=int, default=0, help="Meta-Val 最多使用多少条 Episode，0 表示全部")
     fomaml.add_argument(
         "--experience-bank", type=Path, required=True,
@@ -90,6 +98,22 @@ def main() -> None:
         "--ablation-from", type=Path, default=None,
         help="先验留出 metrics.json；若提供则只消融其中「损失↓且 AP↓」的 Episode",
     )
+    holdout.add_argument(
+        "--factorial", action="store_true",
+        help="固定检查点的 θ/ψ，强制打开候选增量，析因模块开关、ρ 倍率和 Top-1",
+    )
+    holdout.add_argument(
+        "--eval-split", choices=("holdout", "meta_val"), default="holdout",
+        help="析因用的 Episode：holdout 只报告，meta_val 用于选模决策",
+    )
+    holdout.add_argument(
+        "--factorial-temperature", type=float, default=None,
+        help="4 卡 Softmax 温度；省略时用策略对象上的 card_temperature。v5.6 复现请传 0.5",
+    )
+    holdout.add_argument(
+        "--max-episodes", type=int, default=0,
+        help="只跑前若干条，0 表示该 split 全部。用于冒烟",
+    )
 
     rpn = commands.add_parser("diagnose-rpn", help="诊断 RPN 各阶段覆盖")
     rpn.add_argument("--checkpoint", type=Path, required=True)
@@ -117,7 +141,8 @@ def main() -> None:
             args.theta0, args.run_name, args.pilot, args.dry_run, args.prescreen_k, args.prescreen_audit,
             args.prescreen_audit_every, args.sketch_dim, args.val_ap50, args.val_max_episodes,
             args.resume, experience_bank=args.experience_bank, epochs=args.epochs or None,
-            no_borrow=args.no_borrow,
+            no_borrow=args.no_borrow, freeze_theta=args.freeze_theta,
+            init_checkpoint=args.init_checkpoint,
         )
     elif args.command == "experience-bank":
         import re
@@ -145,6 +170,10 @@ def main() -> None:
             null_eval_threshold=args.null_eval_threshold,
             module_ablation=bool(args.module_ablation),
             ablation_from=args.ablation_from,
+            factorial=bool(args.factorial),
+            eval_split=args.eval_split,
+            factorial_temperature=args.factorial_temperature,
+            max_episodes=int(args.max_episodes or 0),
         )
     elif args.command == "diagnose-rpn":
         diagnose_rpn(args.checkpoint, args.samples, args.output)

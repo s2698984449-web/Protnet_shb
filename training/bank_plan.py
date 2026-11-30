@@ -295,7 +295,9 @@ def plan_module_borrow(
         candidate_align=feed_align,
     )
     mix, card_weights = mix_cards_from_logits(
-        card_logits, units, mask, temperature=float(controller.policy.card_temperature),
+        card_logits, units, mask,
+        temperature=float(controller.policy.card_temperature),
+        top_k=int(getattr(controller.policy, "card_sparse_top_k", 0) or 0) or None,
     )
     selected_key_embed = mix_selected_key_embed(card_weights, key_tensor, mask)
     threshold = float(controller.policy.null_eval_threshold)
@@ -403,11 +405,24 @@ def plan_modules_in_graph_order(
         plan = plan_module_borrow(
             bank, module, keys[KEY_FOR_MODULE[module]], excluded_group, allowed_families,
             controller, allow_borrow, support_step_l2=float(step_l2.get(module, 0.0)),
-            upstream_state=upstream, prior_plans=decided, support_grad=grad,
+            upstream_state=upstream, prior_plans=decided,             support_grad=grad,
         )
+        if module in getattr(controller.policy, "locked_modules", ()):
+            lock_closed_plan(plan)
         decided[module] = plan
         plans.append(plan)
     return plans
+
+
+def lock_closed_plan(plan: dict) -> None:
+    """锁住的模块前向不注入，下游读到的 z 为 0，并且不再给 ψ 梯度。"""
+    force_close_plan(plan)
+    gate = plan.get("borrow_gate")
+    if torch.is_tensor(gate) and float(gate.detach()) != 0.0:
+        plan["borrow_gate"] = gate * 0.0
+    plan["z_hard"] = 0.0
+    plan["locked"] = True
+    plan["null_decision"] = "locked"
 
 
 def force_close_plan(plan: dict) -> None:
@@ -473,8 +488,10 @@ def apply_force_close_and_replan(
         plan = plan_module_borrow(
             bank, module, keys[KEY_FOR_MODULE[module]], excluded_group, allowed_families,
             controller, allow_borrow, support_step_l2=float(step_l2.get(module, 0.0)),
-            upstream_state=upstream, prior_plans=decided, support_grad=grad,
+            upstream_state=upstream, prior_plans=decided,             support_grad=grad,
         )
+        if module in getattr(controller.policy, "locked_modules", ()):
+            lock_closed_plan(plan)
         decided[module] = plan
         for index, old in enumerate(plans):
             if old["module"] == module:
@@ -634,18 +651,26 @@ def attach_dense_first_order_labels(
 
 
 def gamma_runtime_values(controller: GammaController) -> dict:
-    """条件化决策网络运行时读数：ρ 上限与 Null 头偏置。"""
-    null_bias = float(controller.policy.policy.null_head.bias.detach().reshape(-1)[0])
+    """条件化决策网络运行时读数：ρ 上限与各模块 Null 头偏置。"""
+    bias = controller.policy.policy.null_head.bias.detach().reshape(-1)
+    null_bias_by_module = {
+        module: float(bias[index]) if index < int(bias.numel()) else float(bias[-1])
+        for index, module in enumerate(MODULES)
+    }
     return {
         "rho_max": float(controller.rho_max),
         "rho_max_by_module": {
             module: float(controller.policy.rho_max_for(module))
             for module in MODULES
         },
-        "null_bias": null_bias,
+        "null_bias": float(sum(null_bias_by_module.values()) / max(len(null_bias_by_module), 1)),
+        "null_bias_by_module": null_bias_by_module,
         "kind": str(controller.state_dict().get("kind")),
         "force_close_prob": float(getattr(controller.policy, "force_close_prob", 0.0)),
         "null_eval_threshold": float(controller.policy.null_eval_threshold),
+        "card_sparse_top_k": int(getattr(controller.policy, "card_sparse_top_k", 0) or 0),
+        "policy_grad_accum_steps": int(getattr(controller.policy, "policy_grad_accum_steps", 1) or 1),
+        "card_utility_credit": bool(getattr(controller.policy, "card_utility_credit", True)),
     }
 
 

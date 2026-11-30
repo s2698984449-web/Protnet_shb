@@ -1,10 +1,11 @@
-"""条件化模块知识迁移 v5.5。
+"""条件化模块知识迁移 v5.7。
 
 相似度只负责召回；MLP 选卡、硬门控 z、强度 ρ。
 动作 a_m=(z_m, c_m, ρ_m)：z_m=0 时注入严格为 0。
 门控以精确 LOO/Add-One 效用为主监督（label_parts 模块用分项损失）；
 稠密一阶门控只对 gate_loss_modules 作辅助。选卡只由卡探针与一阶 listwise 学，
 幅度项不再经 ‖mix‖ 推卡权重。注入决策只能读 Support，不能读 Query。
+v5.7：分模块独立 null 输出、稀疏 Top-K 选卡、ψ 梯度累积；冻结 θ 时可关损失卡效用回写。
 """
 
 from __future__ import annotations
@@ -18,9 +19,14 @@ import torch.nn.functional as F
 from training.retrieval_memory import MODULES, load_retrieval_config
 
 _EPS = 1e-12
-POLICY_KIND = "conditional_transfer_v56"
-# v5.6 升级为低维归一化标量直通 + 压缩上下文架构，与旧权重形状不兼容，新训写 v56。
-COMPATIBLE_POLICY_KINDS = frozenset({"conditional_transfer_v56"})
+POLICY_KIND = "conditional_transfer_v58"
+# v5.7 起分模块 null 头；v56 的单输出在 load_state_dict 里复制到各模块。
+# 加载 v56/v57 时卸掉 v58 的模块锁，避免旧检查点被新配置改写注入。
+COMPATIBLE_POLICY_KINDS = frozenset({
+    "conditional_transfer_v56",
+    "conditional_transfer_v57",
+    "conditional_transfer_v58",
+})
 UTILITY_FEATURE_DIM = 4  # mean, std, log1p(count), neg_rate
 # cos(g,d), ⟨g,d⟩/‖g‖, ‖d_⊥‖/‖d‖, log‖d‖, log‖g‖
 ALIGN_FEATURE_DIM = 5
@@ -238,7 +244,8 @@ class ConditionalTransferMLP(nn.Module):
             nn.LayerNorm(hidden),
             nn.ReLU(inplace=True),
         )
-        self.null_head = nn.Linear(hidden, 1)
+        # v5.7：每模块独立 null 输出，避免共享 bias 被某一模块负样本拖进全拒。
+        self.null_head = nn.Linear(hidden, len(MODULES))
         self.rho_fuse = nn.Sequential(
             nn.Linear(hidden + self.summary_dim, hidden),
             nn.LayerNorm(hidden),
@@ -340,7 +347,7 @@ class ConditionalTransferMLP(nn.Module):
         )
         direct = self.null_direct(torch.cat([gate_summary, shared_ctx], dim=0))
         null_context = self.null_fuse(torch.cat([cand_context, direct], dim=0))
-        null_logit = self.null_head(null_context).reshape(())
+        null_logit = self.null_head(null_context).reshape(-1)[module_index]
         rho_context = self.rho_fuse(torch.cat([cand_context, gate_summary], dim=0))
         rho_raw = self.rho_head(rho_context).reshape(())
         return card_logits, null_logit, rho_raw
@@ -470,9 +477,23 @@ class TransferPolicyController:
         self.card_temperature = float(loo.get("card_temperature", 0.5))
         if self.card_temperature <= 0.0:
             raise ValueError("module_loo.card_temperature 必须 > 0")
+        # 0 表示全候选 Softmax。析因里 Top-1 没有稳定优于 4 卡，且有单条大幅回撤。
+        self.card_sparse_top_k = int(loo.get("card_sparse_top_k", 0))
+        if self.card_sparse_top_k < 0 or self.card_sparse_top_k > self.max_candidates:
+            raise ValueError("module_loo.card_sparse_top_k 必须在 [0, max_top_k]")
+        raw_locked = config.get("locked_modules") or []
+        self.locked_modules = tuple(dict.fromkeys(str(name) for name in raw_locked))
+        unknown_locked = set(self.locked_modules) - set(MODULES)
+        if unknown_locked:
+            raise ValueError(f"locked_modules 含未知模块：{sorted(unknown_locked)}")
         self.card_pair_loss_weight = float(loo.get("card_pair_loss_weight", 2.0))
         if self.card_pair_loss_weight < 0.0:
             raise ValueError("module_loo.card_pair_loss_weight 必须 ≥ 0")
+        # 是否把 LOO/卡探针损失效用回写到卡片；冻结 θ 诊断显示其与 AP 反号，默认开、可关。
+        self.card_utility_credit = bool(config.get("card_utility_credit", True))
+        # ψ Adam 梯度累积步数：缓解每步只监督 1 个模块的高方差。
+        self.policy_grad_accum_steps = max(1, int(config.get("policy_grad_accum_steps", 1)))
+        self._policy_accum_count = 0
         fo = config.get("first_order") or {}
         # 稠密一阶可按模块白名单监督；日志 corr 需足够多有效卡。
         self.fo_enabled = bool(fo.get("enabled", True))
@@ -561,6 +582,29 @@ class TransferPolicyController:
             lr=float(config.get("policy_adam_lr", 0.001)),
         )
 
+    def begin_policy_backward(self) -> None:
+        """累积首步清空梯度；中间步保留。"""
+        if int(self._policy_accum_count) == 0:
+            self.optimizer.zero_grad(set_to_none=True)
+
+    def finish_policy_backward(self, loss: torch.Tensor) -> None:
+        """按 policy_grad_accum_steps 缩放后反传；满窗口再 step。"""
+        scale = float(max(1, int(self.policy_grad_accum_steps)))
+        (loss / scale).backward()
+        self._policy_accum_count = int(self._policy_accum_count) + 1
+        if int(self._policy_accum_count) >= int(self.policy_grad_accum_steps):
+            self.optimizer.step()
+            self.optimizer.zero_grad(set_to_none=True)
+            self._policy_accum_count = 0
+
+    def flush_policy_grads(self) -> None:
+        """epoch 结束时若还有未满的累积窗口，强制 step。"""
+        if int(self._policy_accum_count) <= 0:
+            return
+        self.optimizer.step()
+        self.optimizer.zero_grad(set_to_none=True)
+        self._policy_accum_count = 0
+
     def fo_supervises(self, module: str) -> bool:
         """是否对该模块施加稠密一阶辅助损失。"""
         return bool(self.fo_enabled) and bool(self.fo_supervise) and module in self.fo_supervise_modules
@@ -589,13 +633,16 @@ class TransferPolicyController:
             counts[1] += 1
 
     def next_loo_modules(self) -> list[str]:
-        """轮换抽出本步要做 Leave-One-Out 的模块。"""
+        """轮换抽出本步要做 Leave-One-Out 的模块。锁住的模块不参与。"""
         if not self.loo_enabled:
             return []
-        count = min(self.loo_modules_per_step, len(MODULES))
+        pool = [module for module in MODULES if module not in self.locked_modules]
+        if not pool:
+            return []
+        count = min(self.loo_modules_per_step, len(pool))
         chosen = []
         for _ in range(count):
-            chosen.append(MODULES[self._loo_cursor % len(MODULES)])
+            chosen.append(pool[self._loo_cursor % len(pool)])
             self._loo_cursor += 1
         return chosen
 
@@ -703,12 +750,33 @@ class TransferPolicyController:
             )
         if "key_dim" in payload and int(payload["key_dim"]) != self.key_dim:
             raise ValueError("决策网络 key_dim 与当前配置不一致")
-        self.policy.load_state_dict(payload["policy"])
+        policy_state = dict(payload["policy"])
+        # v56→v57：共享 null_head[1] 复制到 5 个模块输出。
+        weight = policy_state.get("null_head.weight")
+        bias = policy_state.get("null_head.bias")
+        target_w = self.policy.null_head.weight
+        if torch.is_tensor(weight) and tuple(weight.shape) != tuple(target_w.shape):
+            if int(weight.shape[0]) == 1 and int(target_w.shape[0]) == len(MODULES):
+                policy_state["null_head.weight"] = weight.repeat(len(MODULES), 1)
+                if torch.is_tensor(bias) and int(bias.numel()) == 1:
+                    policy_state["null_head.bias"] = bias.repeat(len(MODULES))
+            else:
+                raise ValueError(
+                    f"null_head 形状不兼容：checkpoint={tuple(weight.shape)} "
+                    f"current={tuple(target_w.shape)}"
+                )
+        self.policy.load_state_dict(policy_state)
         if payload.get("ap_head") is not None:
             self.ap_head.load_state_dict(payload["ap_head"])
-        opt_state = payload.get("policy_optimizer_state") or payload.get("optimizer")
-        if opt_state is not None:
-            self.optimizer.load_state_dict(opt_state)
+        # 旧 ψ 按自己的协议注入；v58 的锁只约束本版本新训和它自己的检查点。
+        if kind not in {None, POLICY_KIND}:
+            self.locked_modules = ()
+        # 优化器状态在 null_head 扩维后形状变化，跳过以免静默错位；ψ 重新累积动量。
+        if kind in {None, POLICY_KIND}:
+            opt_state = payload.get("policy_optimizer_state") or payload.get("optimizer")
+            if opt_state is not None:
+                self.optimizer.load_state_dict(opt_state)
+        self._policy_accum_count = 0
         if "rho_max" in payload:
             self.rho_max = float(payload["rho_max"])
         if isinstance(payload.get("rho_max_by_module"), dict):
@@ -803,16 +871,27 @@ def mix_cards_from_logits(
     mask: torch.Tensor,
     *,
     temperature: float = 1.0,
+    top_k: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """仅对真实候选 Softmax；Null/z 不进入该 Softmax。temperature<1 更锐。"""
+    """仅对真实候选 Softmax；Null/z 不进入该 Softmax。temperature<1 更锐。
+
+    top_k 非空时，在 Softmax 前把非 Top-K 候选打成 −∞，实现稀疏路由。
+    """
     logits = card_logits.clone()
     if int(mask.sum()) == 0:
         weights = torch.zeros_like(logits)
         return torch.zeros(units.shape[-1]), weights
+    keep = mask.bool()
+    if top_k is not None and int(top_k) > 0 and int(keep.sum()) > int(top_k):
+        masked_scores = torch.where(keep, logits, torch.full_like(logits, -1e9))
+        _, chosen = torch.topk(masked_scores, k=int(top_k), dim=0)
+        sparse = torch.zeros_like(keep)
+        sparse[chosen] = True
+        keep = keep & sparse
     temp = max(float(temperature), 1e-3)
-    logits = torch.where(mask, logits / temp, torch.full_like(logits, -1e6))
+    logits = torch.where(keep, logits / temp, torch.full_like(logits, -1e6))
     weights = torch.softmax(logits, dim=0)
-    weights = torch.where(mask, weights, torch.zeros_like(weights))
+    weights = torch.where(keep, weights, torch.zeros_like(weights))
     total = weights.sum().clamp_min(_EPS)
     weights = weights / total
     mix = (weights.unsqueeze(1) * units).sum(dim=0)
@@ -865,15 +944,16 @@ def counterfactual_policy_loss(
     null_sign_accept_weight: float = 1.0,
     null_sign_margin: float = 0.5,
 ) -> torch.Tensor:
-    """按模块条件贡献 U_m 更新选卡/z/ρ；不得把整任务 U 广播到所有模块。
+    """按模块条件贡献 U_m 更新选卡与 ρ；不得把整任务 U 广播到所有模块。
 
-    幅度项 = z_ste · ρ · step · ||mix||（mix 停梯度：选卡只由卡探针与一阶 listwise 学）。
-    z=0 时前向为 0，反向仍经 STE 到 null_logit，支持 add-one 效用下的重新开启。
-    另加 null_logit 符号边际项，避免留出卡在阈值下沿。
+    幅度项 = ρ · step · ||mix||。门控与 mix 都停梯度：z 只由 exact_gate 学，
+    避免总损失效用把浅层模块推开。锁住的模块不产生该项。
     """
     total = None
     for plan in plans:
         module = plan["module"]
+        if plan.get("locked"):
+            continue
         if module not in module_utilities:
             continue
         if not plan.get("valid"):
@@ -889,8 +969,8 @@ def counterfactual_policy_loss(
         step = float(plan.get("support_step_l2") or 1.0)
         if step <= 0.0:
             continue
-        # ‖mix‖ 只奖励权重集中、与选对卡无关：不让幅度项经它推卡 logits。
-        amplitude = gate * rho * step * torch.linalg.vector_norm(mix.detach().float().reshape(-1))
+        # 门控与 mix 停梯度：幅度项只更新 ρ。z 交给 exact_gate。
+        amplitude = rho * step * torch.linalg.vector_norm(mix.detach().float().reshape(-1))
         weighted = (-utility) * amplitude
         try:
             weighted = weighted + null_sign_policy_loss(
@@ -1090,12 +1170,15 @@ def exact_gate_loss(
     return loss, target
 
 
-def epoch_borrow_rate(episodes: list[dict]) -> float | None:
-    """模块决策 Borrow/(Borrow+Null)；Empty 不计。"""
+def epoch_borrow_rate(episodes: list[dict], *, skip_modules: tuple[str, ...] = ()) -> float | None:
+    """模块决策 Borrow/(Borrow+Null)；Empty 与锁住的模块不计。"""
+    skipped = set(skip_modules)
     borrow = 0
     null = 0
     for row in episodes:
-        for choice in (row.get("module_choices") or {}).values():
+        for module, choice in (row.get("module_choices") or {}).items():
+            if module in skipped:
+                continue
             if choice == "Borrow":
                 borrow += 1
             elif choice == "Null":

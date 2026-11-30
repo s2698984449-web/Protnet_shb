@@ -16,6 +16,8 @@ trim_sketch_dim: 8192
 trim_splits: 3
 trim_calibration_min_members: 8
 min_members_for_ties: 5
+# 条件化迁移 v5.8：锁住 Backbone/Where。两边析因的单条灾难都来自浅层，留出均值被一条 zipper 抬高。
+locked_modules: [Backbone, Where]
 # 条件化迁移 v5.4：v5.3 + Backbone 分项一阶标签 / 注入否决。
 rho_max: 0.3
 # v5.6：Backbone 梯度范数最大且经 FPN 级联放大（消融 6/6 有害），单独收紧 ρ 上限防 AP75 回撤。
@@ -47,8 +49,9 @@ module_loo:
   null_sign_refuse_weight: 2.0
   null_sign_accept_weight: 1.0
   null_sign_margin: 0.5
-  # 卡 Softmax 温度 <1 更锐；配对损失加权。
+  # v5.8：析因里 Top-1 不优于 4 卡，且单条可到 −0.13。回到温度 0.5 的全 Softmax。
   card_temperature: 0.5
+  card_sparse_top_k: 0
   card_pair_loss_weight: 2.0
 # 一阶对齐：卡本是 −αg；Support 对齐≠Query 有用，只作特征/日志，不作硬规则。
 first_order:
@@ -69,19 +72,24 @@ first_order:
   gate_deadzone: 0.0005
   # supervise=true 时乘到 null_sign_*_weight 上；0=关掉符号边际。
   null_sign_scale: 0.0
-  # 每轮 Borrow 率（模块决策 Borrow/(Borrow+Null)）越界则早停。
+  # 每轮 Borrow 率（未锁模块的 Borrow/(Borrow+Null)）越界则早停。
+  # 上限 1：三个头模块可以同时开，不再被 0.95 误伤。
   borrow_rate_min: 0.20
-  borrow_rate_max: 0.95
-  # v5.4：Backbone 全损失一阶常「损失↓AP↓」；改用更贴近 AP 的分项作标签。
+  borrow_rate_max: 1.0
+  # v5.7：Class/Roi/Box 也用 AP 代理分项作 exact_gate/LOO 标签，纠正 loss↓AP↓。
   label_parts:
     Backbone: [ranking, hard_negative, localization]
+    RoiFeature: [ranking, hard_negative, localization]
+    Box: [ranking, hard_negative, localization]
+    Class: [ranking, hard_negative]
   # 注入前分项一阶否决：只读 Support 梯度（v5.4 读 Query 属留出泄漏，已废）；默认关，交给 ψ 学。
   inject_parts_gate: false
 # v5.5 主门控监督：本步 LOO/Add-One 精确效用的符号直接训练 null_logit。
 # label_parts 中的模块用分项损失算同一反事实差；跨步按模块正负频次再平衡。
 exact_gate:
   enabled: true
-  loss_weight: 2.0
+  # 回调至 0.8 + policy_adam_lr=0.001：避免 v5.6 6 倍过猛步长把 null_head.bias 推入全拒饱和区。
+  loss_weight: 0.8
   deadzone: 0.0001
   max_class_weight: 4.0
 ap_utility:
@@ -90,8 +98,12 @@ ap_utility:
   every_n_steps: 0
   hidden: 64
 policy_hidden: 128
-# v5.6：配合低维归一化双路架构，在 θ 黄金窗口（前 3-6 轮）内加速 ψ 门控收敛。
-policy_adam_lr: 0.003
+# 配合两阶段解耦（冻结 θ 专训 ψ）恢复温和步长，防止门控过早饱和。
+policy_adam_lr: 0.001
+# v5.7：每 5 步累积一次 ψ 更新，降低单模块 LOO 标签噪声。
+policy_grad_accum_steps: 5
+# 默认回写卡效用；--freeze-theta 训练时自动关闭（损失效用与 AP 反号）。
+card_utility_credit: true
 feature_dim: 256
 geometry_dim: 6
 cluster_seed: 20261124

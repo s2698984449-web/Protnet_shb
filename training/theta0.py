@@ -635,6 +635,7 @@ def fomaml_resume_fingerprint(provenance: dict) -> dict:
         "where_loss_weight", "views_per_group", "fallback_views_per_group", "gradient_checkpointing",
         "prescreen_k", "prescreen_audit", "prescreen_audit_every", "sketch_dim", "val_ap50",
         "val_max_episodes", "pilot", "first_order", "grad_clip_norm", "ignore_iou",
+        "allow_borrow", "freeze_theta", "init_checkpoint",
     )
     return {
         "supervised_theta0_sha256": provenance["supervised_theta0_sha256"],
@@ -1184,6 +1185,15 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                 if not resume_state.get("inner_lr_state"):
                     raise RuntimeError("检索式续训缺少模块学习率")
                 inner_lr_controller.load_state_dict(resume_state["inner_lr_state"])
+        elif meta.get("init_checkpoint") and inner_lr_controller is not None:
+            init_payload = load_checkpoint(Path(meta["init_checkpoint"]))
+            if init_payload.get("inner_lr_state"):
+                inner_lr_controller.load_state_dict(init_payload["inner_lr_state"])
+                print(
+                    f"FOMAML 从 init_checkpoint 同步模块学习率：{Path(meta['init_checkpoint']).name}",
+                    flush=True,
+                )
+            del init_payload
         held_theta0 = load_checkpoint(provenance["supervised_theta0"])
         theta0_weights = held_theta0["model"]
         del held_theta0
@@ -1241,7 +1251,25 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
         write_resume(1, 0, False)
     base_outer_lr = float(meta["outer_lr"])
     outer_lr_min_ratio = float(meta.get("outer_lr_min_ratio", 1.0))
+    freeze_theta = bool(meta.get("freeze_theta", False))
     effective_patience = max(patience, 3) if (retrieval_val and patience > 0) else patience
+    if freeze_theta:
+        print("FOMAML 两阶段解耦模式：冻结共享底座 θ 与 α，专训条件化决策网络 ψ", flush=True)
+        if gamma_controller is not None:
+            # 冻结诊断：损失卡效用与 AP 反号，停回写以免污染 ψ 输入特征。
+            gamma_controller.policy.card_utility_credit = False
+            print(
+                f"FOMAML 冻结模式：关闭损失卡效用回写；ψ 累积步="
+                f"{int(gamma_controller.policy.policy_grad_accum_steps)}；"
+                f"选卡="
+                + (
+                    "全 Softmax"
+                    if int(gamma_controller.policy.card_sparse_top_k) <= 0
+                    else f"Top-{int(gamma_controller.policy.card_sparse_top_k)}"
+                )
+                + f"；锁模块={list(gamma_controller.policy.locked_modules) or '无'}",
+                flush=True,
+            )
     for epoch in range(1, meta["epochs"] + 1):
             if cursor["status"] == "finalize":
                 break
@@ -1293,6 +1321,11 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                         shutil.rmtree(epoch_dir)
                 if (epoch_dir / "module_memory.pt").is_file():
                     retrieval_bank = load_experience_bank(epoch_dir, current_hash)
+                elif freeze_theta and retrieval_bank.get("theta_sha256") == current_hash and epoch > 1:
+                    print(
+                        f"FOMAML θ 已冻结，复用静止经验库 {Path(retrieval_bank['directory']).name}（epoch={epoch}）",
+                        flush=True,
+                    )
                 else:
                     # 刷新峰值前把家族 Feature Δ 卸到磁盘，避免与拼卡叠加占满内存。
                     library_index = {family: entry["episode_id"] for family, entry in library.items()}
@@ -1386,6 +1419,7 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                             theta0_state=theta0_weights, adapter=adapter,
                             writable_cache=run_dir / "feature_cache",
                             extra_caches=[run_dir / "feature_cache"],
+                            freeze_theta=freeze_theta,
                         )
                         prescreen_seconds = step.pop("retrieval_seconds")
                         borrowed = {}
@@ -1590,7 +1624,11 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
             if gamma_controller is not None:
                 from training.transfer_policy import epoch_borrow_rate
 
-                borrow_rate = epoch_borrow_rate(current["episodes"])
+                gamma_controller.policy.flush_policy_grads()
+                borrow_rate = epoch_borrow_rate(
+                    current["episodes"],
+                    skip_modules=tuple(getattr(gamma_controller.policy, "locked_modules", ()) or ()),
+                )
                 current["borrow_rate"] = borrow_rate
             result["history"].append(current)
             if retrieval_bank is not None:
@@ -1840,7 +1878,7 @@ def train_theta0_fomaml(
     theta0: Path, run_name: str, pilot: bool, dry_run: bool, prescreen_k: int = 0, prescreen_audit: int = 0,
     prescreen_audit_every: int = 10, sketch_dim: int = SKETCH_DIM, val_ap50: bool = False, val_max_episodes: int = 0,
     resume: bool = False, experience_bank: Path | None = None, epochs: int | None = None,
-    no_borrow: bool = False,
+    no_borrow: bool = False, freeze_theta: bool = False, init_checkpoint: Path | None = None,
 ) -> dict:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", run_name):
         raise ValueError("run-name 只能使用字母、数字、连字符和下划线")
@@ -1910,6 +1948,11 @@ def train_theta0_fomaml(
     settings["val_ap50"] = bool(val_ap50)
     settings["val_max_episodes"] = int(val_max_episodes)
     settings["allow_borrow"] = not bool(no_borrow)
+    settings["freeze_theta"] = bool(freeze_theta)
+    if freeze_theta and no_borrow:
+        raise ValueError("--freeze-theta 与 --no-borrow 不能同时开启（θ 和 ψ 都不更新）")
+    init_path = Path(init_checkpoint).resolve(strict=True) if init_checkpoint is not None else None
+    settings["init_checkpoint"] = "" if init_path is None else str(init_path)
     if settings["prescreen_audit_every"] < 1:
         raise ValueError("prescreen-audit-every 必须为正")
     if settings["sketch_dim"] < 1:
@@ -1981,7 +2024,15 @@ def train_theta0_fomaml(
     else:
         if resume_path.is_file() or finished.is_file():
             raise ValueError(f"已有断点或完成权重，请使用 --resume 或换运行名：{run_dir}")
-        detector.load_state_dict(parent["model"], strict=True)
+        if init_path is not None:
+            init_ckpt = load_checkpoint(init_path)
+            if "model" not in init_ckpt:
+                raise KeyError(f"--init-checkpoint 缺少 model：{init_path}")
+            detector.load_state_dict(init_ckpt["model"], strict=True)
+            print(f"FOMAML 使用初始底座权重：{init_path}", flush=True)
+            del init_ckpt
+        else:
+            detector.load_state_dict(parent["model"], strict=True)
         resume_state = None
     del parent
     with b0_run_directory(run_dir, resume=resume):

@@ -272,6 +272,7 @@ class RetrievalWiringTest(unittest.TestCase):
         ]
         self.assertTrue(any(plan["inject"] for plan in opened))
         utilities = {plan["module"]: 0.8 for plan in opened if plan["inject"]}
+        controller.policy.policy_grad_accum_steps = 1
         apply_counterfactual_policy(controller, opened, utilities)
         after_open = {name: float(param.detach().sum()) for name, param in controller.policy.policy.named_parameters()}
         self.assertTrue(any(after_open[name] != before[name] for name in before))
@@ -280,6 +281,7 @@ class RetrievalWiringTest(unittest.TestCase):
         bank = _retrieval_bank()
         key = torch.tensor([4.0, 0.0, 0.0, 0.0])
         helpful = GammaController()
+        helpful.policy.policy_grad_accum_steps = 1
         with torch.no_grad():
             helpful.policy.policy.null_head.bias.fill_(-8.0)
         helpful_plan = [

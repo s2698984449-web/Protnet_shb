@@ -1123,7 +1123,7 @@ def apply_counterfactual_policy(
     if bool(getattr(policy, "exact_gate_enabled", False)) and gate_utilities:
         for module, value in gate_utilities.items():
             plan = by_module.get(module)
-            if plan is None:
+            if plan is None or plan.get("locked"):
                 continue
             w_pos, w_neg = policy.exact_gate_class_weights(module)
             try:
@@ -1142,7 +1142,7 @@ def apply_counterfactual_policy(
     if bool(getattr(policy, "fo_enabled", False)) and bool(getattr(policy, "fo_supervise", False)):
         gate_items: list[tuple[torch.Tensor, float]] = []
         for plan in plans:
-            if not policy.fo_supervises(plan["module"]):
+            if plan.get("locked") or not policy.fo_supervises(plan["module"]):
                 continue
             utilities = plan.get("fo_card_utilities")
             if not torch.is_tensor(utilities):
@@ -1182,7 +1182,7 @@ def apply_counterfactual_policy(
             plans, module_utilities,
             corr_min_cards=int(getattr(policy, "fo_corr_min_cards", 3)),
         )
-    if rho_probe and rho_probe.get("module") in by_module:
+    if rho_probe and rho_probe.get("module") in by_module and not by_module[rho_probe["module"]].get("locked"):
         plan = by_module[rho_probe["module"]]
         try:
             if rho_probe.get("pairwise"):
@@ -1201,7 +1201,7 @@ def apply_counterfactual_policy(
             loss = term if loss is None else loss + term
         except ValueError:
             pass
-    if card_probe and card_probe.get("module") in by_module:
+    if card_probe and card_probe.get("module") in by_module and not by_module[card_probe["module"]].get("locked"):
         plan = by_module[card_probe["module"]]
         try:
             if card_probe.get("pairwise"):
@@ -1268,9 +1268,8 @@ def apply_counterfactual_policy(
             "fo_gate_loss": None,
             "exact_gate_loss": None,
         }
-    controller.policy.optimizer.zero_grad(set_to_none=True)
-    loss.backward()
-    controller.policy.optimizer.step()
+    controller.policy.begin_policy_backward()
+    controller.policy.finish_policy_backward(loss)
     return {
         "loss": float(loss.detach()),
         "module_utilities": {module: float(module_utilities.get(module, 0.0)) for module in MODULES},
@@ -1859,9 +1858,9 @@ def retrieval_fomaml_step(
     controller: GammaController, device, settings: dict, *, allow_borrow: bool,
     inner_lr_controller: InnerLRController | None = None,
     theta0_state: dict | None = None, adapter=None, read_only_cache: bool = False, writable_cache=None,
-    extra_caches=None,
+    extra_caches=None, freeze_theta: bool = False,
 ) -> dict:
-    """检索、临时注入、Support 一步；Query 反事实效用更新 ψ；共享 θ 用借用臂梯度外更新。"""
+    """检索、临时注入、Support 一步；Query 反事实效用更新 ψ；未冻结时共享 θ 用借用臂梯度外更新。"""
     from time import perf_counter
 
     if adapter is None:
@@ -1939,18 +1938,30 @@ def retrieval_fomaml_step(
         torch.cuda.empty_cache()
     rng_cpu = torch.get_rng_state()
     rng_cuda = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
-    # 借用臂：Query 损失 + θ 外循环梯度
+    # 借用臂：冻结 θ 时只算前向损失不反传 30M 参数；否则取 Query 损失 + θ 外循环梯度
     part_t = perf_counter()
     loss_all_parts = None
-    if want_gate_parts:
-        query_loss, query_grads, packed_query, loss_all_parts = query_total_packed_grads(
-            detector, query_records, device, settings, bank["layouts"], parts=gate_parts,
-        )
+    query_grads = None
+    packed_query = None
+    if freeze_theta:
+        if want_gate_parts:
+            loss_borrow, loss_all_parts = mean_query_detection_loss(
+                detector, query_records, device, settings, parts=gate_parts,
+            )
+            loss_borrow = float(loss_borrow)
+            loss_all_parts = float(loss_all_parts)
+        else:
+            loss_borrow = float(mean_query_detection_loss(detector, query_records, device, settings))
     else:
-        query_loss, query_grads, packed_query = query_total_packed_grads(
-            detector, query_records, device, settings, bank["layouts"],
-        )
-    loss_borrow = float(query_loss.detach()) if torch.is_tensor(query_loss) else float(query_loss)
+        if want_gate_parts:
+            query_loss, query_grads, packed_query, loss_all_parts = query_total_packed_grads(
+                detector, query_records, device, settings, bank["layouts"], parts=gate_parts,
+            )
+        else:
+            query_loss, query_grads, packed_query = query_total_packed_grads(
+                detector, query_records, device, settings, bank["layouts"],
+            )
+        loss_borrow = float(query_loss.detach()) if torch.is_tensor(query_loss) else float(query_loss)
     outer_parts["query_grad"] = perf_counter() - part_t
     detector.load_state_dict(snapshot, strict=True)
     # 对照臂：相同 Support/Query/RNG，无借用；FO 开启时在 Null θ' 上再取 Query 打包梯度作稠密标签。
@@ -1964,7 +1975,13 @@ def retrieval_fomaml_step(
         # 不借时借用臂即对照臂，省一次适配。
         loss_null = loss_borrow
     fo_gate = None
-    if allow_borrow and bool(getattr(controller.policy, "fo_enabled", False)):
+    # 冻结 θ 时跳过 detector 级稠密 FO 反传：门控已由 exact_gate 接管，FO listwise 常与 AP 反号。
+    run_dense_fo = (
+        allow_borrow
+        and (not freeze_theta)
+        and bool(getattr(controller.policy, "fo_enabled", False))
+    )
+    if run_dense_fo:
         # counterfactual 结束后检测器仍在 Null 适应权重上，直接反传 Query。
         _fo_loss, _fo_grads, packed_null_query = query_total_packed_grads(
             detector, query_records, device, settings, bank["layouts"],
@@ -2024,23 +2041,28 @@ def retrieval_fomaml_step(
     if restored != 0.0:
         raise AssertionError(f"外更新前没有恢复到借用前的共享参数：{owner} {restored}")
     part_t = perf_counter()
-    optimizer.zero_grad(set_to_none=True)
-    trainable = [parameter for parameter in detector.parameters() if parameter.requires_grad]
-    if len(trainable) != len(query_grads):
-        raise AssertionError("Query 梯度和共享可训练参数数量不一致")
-    for parameter, grad in zip(trainable, query_grads):
-        parameter.grad = grad
-    grad_norm = torch.nn.utils.clip_grad_norm_(
-        trainable, float(settings["grad_clip_norm"]), error_if_nonfinite=True,
-    ).item()
-    optimizer.step()
-    optimizer.zero_grad(set_to_none=True)
+    if freeze_theta:
+        grad_norm = 0.0
+        outer_change = 0.0
+        updated = before
+    else:
+        optimizer.zero_grad(set_to_none=True)
+        trainable = [parameter for parameter in detector.parameters() if parameter.requires_grad]
+        if len(trainable) != len(query_grads):
+            raise AssertionError("Query 梯度和共享可训练参数数量不一致")
+        for parameter, grad in zip(trainable, query_grads):
+            parameter.grad = grad
+        grad_norm = torch.nn.utils.clip_grad_norm_(
+            trainable, float(settings["grad_clip_norm"]), error_if_nonfinite=True,
+        ).item()
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        updated = _parameter_snapshot(detector)
+        outer_change = max(float((updated[name] - before[name]).abs().max()) for name in before)
+        if grad_norm <= 0 or outer_change <= 0:
+            raise AssertionError("Query 外循环没有更新共享检测器")
     outer_parts["sgd"] = perf_counter() - part_t
     outer_seconds = perf_counter() - outer_started
-    updated = _parameter_snapshot(detector)
-    outer_change = max(float((updated[name] - before[name]).abs().max()) for name in before)
-    if grad_norm <= 0 or outer_change <= 0:
-        raise AssertionError("Query 外循环没有更新共享检测器")
     ap_targets = None
     step_id = int(getattr(controller.policy, "_loo_cursor", 0))
     every = int(controller.policy.ap_utility_every_n_steps)
@@ -2098,7 +2120,8 @@ def retrieval_fomaml_step(
         )
         if module_utilities:
             update_module_contributions(bank, module_utilities, plans)
-        credit_card_utilities(bank, plans, gate_utilities, card_probe)
+        if bool(getattr(controller.policy, "card_utility_credit", True)):
+            credit_card_utilities(bank, plans, gate_utilities, card_probe)
     else:
         proxy = {
             "loss": 0.0,
@@ -2116,7 +2139,7 @@ def retrieval_fomaml_step(
             "exact_gate_loss": None,
         }
     alpha_report = None
-    if inner_lr_controller is not None:
+    if inner_lr_controller is not None and not freeze_theta and packed_query is not None:
         alpha_report = apply_alpha_proxy(inner_lr_controller, adapted["support_grads"], packed_query)
     borrow_applied = any(bool(plan["inject"]) for plan in plans)
     detector.eval()

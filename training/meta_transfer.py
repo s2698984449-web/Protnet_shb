@@ -2199,8 +2199,15 @@ def run_retrieval_holdout(
     null_eval_threshold: float | None = None,
     module_ablation: bool = False,
     ablation_from: Path | None = None,
+    factorial: bool = False,
+    eval_split: str = "holdout",
+    factorial_temperature: float | None = None,
+    max_episodes: int = 0,
 ) -> dict:
-    """检索式 FOMAML 的留出：同一 Support 上比较无借用与检索借用，再报 Query AP50/AP75。"""
+    """检索式 FOMAML 的留出：同一 Support 上比较无借用与检索借用，再报 Query AP50/AP75。
+
+    factorial 时改为固定 θ/ψ 的析因：K1 基线加上强制打开的开关、剂量和 Top-1。
+    """
     from training.evaluation import _product_macro
     from data_proc.fomaml_episodes import episode_records
     from training.experience_bank import (
@@ -2301,6 +2308,20 @@ def run_retrieval_holdout(
             "null_eval_threshold": float(threshold),
             "seed": holdout_seed,
         }
+        if eval_split not in ("holdout", "meta_val"):
+            raise ValueError(f"eval_split 只能是 holdout 或 meta_val，收到 {eval_split}")
+        if factorial and module_ablation:
+            raise ValueError("析因诊断与模块消融不能同时开")
+        if eval_split == "meta_val" and not factorial:
+            raise ValueError("Meta-Val 整集只用于 --factorial 析因诊断")
+        if eval_split == "meta_val":
+            from training.theta0 import load_meta_val_episodes
+
+            episodes = load_meta_val_episodes(provenance_src, 0, int(provenance_src["seed"]))
+        result["provenance"]["eval_split"] = eval_split
+        if int(max_episodes) > 0:
+            episodes = list(episodes)[: int(max_episodes)]
+            result["provenance"]["max_episodes"] = int(max_episodes)
         ablation_ids = None
         if module_ablation:
             if ablation_from is None:
@@ -2318,9 +2339,53 @@ def run_retrieval_holdout(
         print(
             f"检索式留出：{len(episodes)} 条 Episode，经验库 {Path(retrieval['experience_bank_dir']).name}，"
             f"epoch={retrieval['epoch']} hard_null threshold={threshold:.3f} seed={holdout_seed}"
-            + (" module_ablation=on" if module_ablation else ""),
+            + (" module_ablation=on" if module_ablation else "")
+            + (" factorial=on" if factorial else ""),
             flush=True,
         )
+        if factorial:
+            from training.factorial_diag import execute_factorial_eval, factorial_specs
+
+            temperature = (
+                float(gamma.policy.card_temperature)
+                if factorial_temperature is None
+                else float(factorial_temperature)
+            )
+            if temperature <= 0.0:
+                raise ValueError("factorial temperature 必须 > 0")
+            specs = factorial_specs()
+            result["provenance"]["factorial"] = {
+                "temperature": temperature,
+                "variants": [spec["name"] for spec in specs],
+                "force_open": True,
+                "note": "变体增量由 logits 按该温度重算，不乘 z；policy 臂仍尊重原 inject",
+            }
+            print(
+                f"析因诊断：{len(specs)} 个变体，4 卡温度={temperature:g}，"
+                "忽略配置里的 card_sparse_top_k",
+                flush=True,
+            )
+            _write_report(path, result)
+            execute_factorial_eval(
+                result=result,
+                path=path,
+                episodes=episodes,
+                detector=detector,
+                adapter=adapter,
+                bank=bank,
+                gamma=gamma,
+                alpha=alpha,
+                device=device,
+                settings=settings,
+                theta0_state=theta0_state,
+                writable_cache=writable_cache,
+                extra_caches=extra_caches,
+                evaluation=evaluation,
+                holdout_seed=holdout_seed,
+                temperature=temperature,
+                specs=specs,
+            )
+            return result
 
         def _restore(snapshot_state):
             detector.load_state_dict(snapshot_state, strict=True)
@@ -2679,6 +2744,10 @@ def run_holdout(
     null_eval_threshold: float | None = None,
     module_ablation: bool = False,
     ablation_from: Path | None = None,
+    factorial: bool = False,
+    eval_split: str = "holdout",
+    factorial_temperature: float | None = None,
+    max_episodes: int = 0,
 ) -> dict:
     fomaml = Path(fomaml)
     query_best = fomaml.parent / "query_best.pt" if fomaml.name == "last.pt" else fomaml
@@ -2690,7 +2759,13 @@ def run_holdout(
                 null_eval_threshold=null_eval_threshold,
                 module_ablation=module_ablation,
                 ablation_from=ablation_from,
+                factorial=factorial,
+                eval_split=eval_split,
+                factorial_temperature=factorial_temperature,
+                max_episodes=max_episodes,
             )
+    if factorial or eval_split != "holdout":
+        raise ValueError("析因诊断只适用于检索式检查点")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", run_name):
         raise ValueError("run-name 只能使用字母、数字、连字符和下划线")
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
