@@ -1935,10 +1935,19 @@ def load_retrieval_holdout_state(checkpoint: Path):
     bank = load_experience_bank(payload["experience_bank_dir"], payload.get("theta_sha256"))
     assert_compatible_inner_lr(bank, payload["inner_lr_snapshot"], strict=False)
     gamma = GammaController()
-    gamma.load_state_dict(payload.get("policy_state") or payload["gamma_state"])
+    policy_ready = True
+    try:
+        gamma.load_state_dict(payload.get("policy_state") or payload["gamma_state"])
+    except ValueError as exc:
+        text = str(exc)
+        if "决策" not in text:
+            raise
+        gamma = GammaController()
+        policy_ready = False
     alpha = InnerLRController()
     alpha.load_state_dict(payload["inner_lr_state"])
-    for parameter in list(gamma.policy.policy.parameters()) + list(alpha.raw.values()):
+    frozen = list(gamma.policy.policy.parameters()) + list(gamma.policy.translate_phi.parameters())
+    for parameter in frozen + list(alpha.raw.values()):
         parameter.requires_grad_(False)
     if payload.get("bank_version") and payload["bank_version"] != bank["theta_sha256"]:
         raise ValueError("留出检查点的 bank_version 与经验库 theta_hash 不一致")
@@ -1946,6 +1955,7 @@ def load_retrieval_holdout_state(checkpoint: Path):
         "model": payload["model"], "bank": bank, "gamma": gamma, "alpha": alpha,
         "epoch": payload.get("epoch"), "theta_sha256": payload.get("theta_sha256"),
         "experience_bank_dir": payload["experience_bank_dir"],
+        "policy_ready": policy_ready,
     }
 
 
@@ -2397,10 +2407,32 @@ def run_retrieval_holdout(
             if device.type == "cuda":
                 torch.cuda.manual_seed_all(seed)
 
-        def _adapt_score(episode_index: int, episode_row: dict, support_rows, named: dict) -> dict:
+        translate_on = bool(getattr(gamma.policy, "translate_enabled", False))
+        if translate_on:
+            evaluation["batch_size"] = 1
+        result["provenance"]["translate"] = {
+            "enabled": translate_on,
+            "policy_ready": bool(retrieval.get("policy_ready", True)),
+        }
+
+        def _adapt_score(episode_index: int, episode_row: dict, support_rows, named: dict, *, local_rows=None) -> dict:
+            from training.coordinate_translate import split_upstream_prior, translate_class_head_
+            from training.theta0 import _add_named_delta
+
             _seed_episode(episode_index)
             detector.train()
-            retrieval_support_adapt(detector, support_rows, device, settings, values, named)
+            applied = named
+            prior = {}
+            if translate_on:
+                applied, prior = split_upstream_prior(named)
+            retrieval_support_adapt(detector, support_rows, device, settings, values, applied)
+            if translate_on and local_rows is not None:
+                if prior:
+                    _add_named_delta(detector, prior)
+                translate_class_head_(
+                    detector, local_rows, device, float(settings["ignore_iou"]), gamma.policy.translate_phi,
+                    torch.Generator().manual_seed(holdout_seed + int(episode_index)),
+                )
             detector.eval()
             score = _score_adapted_episode(detector, episode_row, adapter, device, evaluation)
             _restore(snapshot)
@@ -2443,15 +2475,33 @@ def run_retrieval_holdout(
             support_grads = support_packed_grads(detector, support, device, settings, bank["layouts"])
             query_grads = support_packed_grads(detector, query_records, device, settings, bank["layouts"])
             _restore(snapshot)
-            # B：检索借用（与 Meta-Val 共用同一只读 Support 决策路径）
+            reference_rows = adapter.build_episode_records(episode, roles=("reference",))
+            local_rows = list(support) + list(reference_rows)
+            k1_trans_score = None
+            if translate_on:
+                k1_trans_score = _adapt_score(index, episode, support, {}, local_rows=local_rows)
+            # B：检索借用。Class 增量在转换时才作为先验。旧 ψ 不能加载时这一臂等于 K1+Trans。
             plans, borrow, parts_gate_refused, _ = _prepare_retrieval_borrow(
                 detector, snapshot, episode, keys, support, bank, gamma, values,
                 threshold, device, settings, support_grads=support_grads,
             )
             attach_first_order_ratio(plans, support_grads, query_grads, values)
+            if not retrieval.get("policy_ready", True):
+                borrow = {}
             _seed_episode(index)
             detector.train()
-            retrieval_support_adapt(detector, support, device, settings, values, borrow)
+            from training.coordinate_translate import split_upstream_prior, translate_class_head_
+            from training.theta0 import _add_named_delta
+
+            applied, prior = split_upstream_prior(borrow) if translate_on else (borrow, {})
+            retrieval_support_adapt(detector, support, device, settings, values, applied)
+            if translate_on:
+                if prior:
+                    _add_named_delta(detector, prior)
+                translate_class_head_(
+                    detector, local_rows, device, float(settings["ignore_iou"]), gamma.policy.translate_phi,
+                    torch.Generator().manual_seed(holdout_seed + int(index)),
+                )
             detector.eval()
             _seed_episode(index)
             query_loss_borrow = float(mean_query_detection_loss(detector, query_records, device, settings))
@@ -2463,7 +2513,12 @@ def run_retrieval_holdout(
                 "family_id": episode["family_id"],
                 "k0": k0_score,
                 "null": null_score,
+                "k1_trans": k1_trans_score,
                 "borrow": borrow_score,
+                "ap50_trans_minus_k1": None if k1_trans_score is None else float(k1_trans_score["ap50"]) - float(null_score["ap50"]),
+                "ap50_borrow_minus_trans": (
+                    None if k1_trans_score is None else float(borrow_score["ap50"]) - float(k1_trans_score["ap50"])
+                ),
                 "query_loss_null": query_loss_null,
                 "query_loss_borrow": query_loss_borrow,
                 "counterfactual_utility": utility_exact,
@@ -2548,9 +2603,11 @@ def run_retrieval_holdout(
                     flush=True,
                 )
             else:
+                trans_txt = "-" if k1_trans_score is None else f"{k1_trans_score['ap50']:.4f}"
                 print(
                     f"留出 {index}/{len(episodes)} {episode['episode_id']} "
                     f"k0={k0_score['ap50']:.4f} k1={null_score['ap50']:.4f} "
+                    f"k1_trans={trans_txt} "
                     f"borrow={borrow_score['ap50']:.4f} delta={row['ap50_delta']:+.4f} "
                     f"U={utility_exact:+.4f} "
                     f"inject={sum(int(plan['inject']) for plan in plans)}/{len(plans)} R[{ratio_text}]",
@@ -2617,6 +2674,8 @@ def run_retrieval_holdout(
         k0_summary = _macro(k0_rows)
         null_summary = _macro(null_rows)
         borrow_summary = _macro(borrow_rows)
+        k1_trans_rows = [row["k1_trans"] for row in result["episodes"].values() if row.get("k1_trans")]
+        k1_trans_summary = None if not k1_trans_rows else _macro(k1_trans_rows)
         deltas = [float(result["episodes"][eid]["ap50_delta"]) for eid in result["episodes"]]
         k1_minus_k0 = [float(result["episodes"][eid]["ap50_k1_minus_k0"]) for eid in result["episodes"]]
         ap75_deltas = [
@@ -2649,7 +2708,16 @@ def run_retrieval_holdout(
         result["summary"] = {
             "k0": k0_summary,
             "null": null_summary,
+            "k1_trans": k1_trans_summary,
             "borrow": borrow_summary,
+            "ap50_trans_minus_k1_product_macro": (
+                None if k1_trans_summary is None else
+                float(k1_trans_summary["product_macro"]["ap50"]) - float(null_summary["product_macro"]["ap50"])
+            ),
+            "ap50_borrow_minus_trans_product_macro": (
+                None if k1_trans_summary is None else
+                float(borrow_summary["product_macro"]["ap50"]) - float(k1_trans_summary["product_macro"]["ap50"])
+            ),
             "ap50_k1_minus_k0_product_macro": (
                 float(null_summary["product_macro"]["ap50"]) - float(k0_summary["product_macro"]["ap50"])
             ),

@@ -285,10 +285,19 @@ def plan_module_borrow(
         else:
             align_rows.append(torch.zeros(ALIGN_FEATURE_DIM, dtype=torch.float32))
     candidate_align = torch.stack(align_rows)
+    from training.coordinate_translate import partner_compatibility
+
+    partners = [
+        name for name, earlier in (prior_plans or {}).items() if earlier.get("inject")
+    ]
+    for offset, meta in enumerate(candidate_meta):
+        if offset >= int(candidate_align.shape[0]) or not bool(mask[offset]):
+            continue
+        candidate_align[offset, 4] = float(torch.tanh(torch.tensor(
+            partner_compatibility(bank, module, meta, partners)
+        )))
     feed_align = None
-    if bool(getattr(controller.policy, "fo_enabled", True)) and bool(
-        getattr(controller.policy, "fo_feed_policy", True)
-    ):
+    if bool(getattr(controller.policy, "fo_feed_policy", True)):
         feed_align = candidate_align
     card_logits, null_logit, rho_raw = controller.policy.policy(
         task_key, sim_tensor, norm_tensor, diff_tensor, util_tensor, module, mask, upstream_state,

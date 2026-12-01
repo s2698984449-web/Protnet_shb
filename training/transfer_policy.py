@@ -1,11 +1,9 @@
-"""条件化模块知识迁移 v5.7。
+"""条件化模块知识迁移 v6。
 
 相似度只负责召回；MLP 选卡、硬门控 z、强度 ρ。
 动作 a_m=(z_m, c_m, ρ_m)：z_m=0 时注入严格为 0。
-门控以精确 LOO/Add-One 效用为主监督（label_parts 模块用分项损失）；
-稠密一阶门控只对 gate_loss_modules 作辅助。选卡只由卡探针与一阶 listwise 学，
-幅度项不再经 ‖mix‖ 推卡权重。注入决策只能读 Support，不能读 Query。
-v5.7：分模块独立 null 输出、稀疏 Top-K 选卡、ψ 梯度累积；冻结 θ 时可关损失卡效用回写。
+Where / Box 默认锁住。Class 卡不进 Support 一步，只作为坐标转换的先验。
+门控标签是翻译之后的 Query ΔAP50。不加载 v5.6–v5.8 的决策权重。
 """
 
 from __future__ import annotations
@@ -19,14 +17,8 @@ import torch.nn.functional as F
 from training.retrieval_memory import MODULES, load_retrieval_config
 
 _EPS = 1e-12
-POLICY_KIND = "conditional_transfer_v58"
-# v5.7 起分模块 null 头；v56 的单输出在 load_state_dict 里复制到各模块。
-# 加载 v56/v57 时卸掉 v58 的模块锁，避免旧检查点被新配置改写注入。
-COMPATIBLE_POLICY_KINDS = frozenset({
-    "conditional_transfer_v56",
-    "conditional_transfer_v57",
-    "conditional_transfer_v58",
-})
+POLICY_KIND = "conditional_transfer_v6"
+COMPATIBLE_POLICY_KINDS = frozenset({"conditional_transfer_v6"})
 UTILITY_FEATURE_DIM = 4  # mean, std, log1p(count), neg_rate
 # cos(g,d), ⟨g,d⟩/‖g‖, ‖d_⊥‖/‖d‖, log‖d‖, log‖g‖
 ALIGN_FEATURE_DIM = 5
@@ -486,6 +478,22 @@ class TransferPolicyController:
         unknown_locked = set(self.locked_modules) - set(MODULES)
         if unknown_locked:
             raise ValueError(f"locked_modules 含未知模块：{sorted(unknown_locked)}")
+        raw_prior = config.get("prior_modules") or []
+        self.prior_modules = tuple(dict.fromkeys(str(name) for name in raw_prior))
+        unknown_prior = set(self.prior_modules) - set(MODULES)
+        if unknown_prior:
+            raise ValueError(f"prior_modules 含未知模块：{sorted(unknown_prior)}")
+        overlap = set(self.prior_modules) & set(self.locked_modules)
+        if overlap:
+            raise ValueError(f"模块不能同时锁住又当先验：{sorted(overlap)}")
+        block = config.get("translate") or {}
+        self.translate_enabled = bool(block.get("enabled", False))
+        self.translate_ap_labels = bool(self.translate_enabled and block.get("ap_labels", False))
+        self.translate_learn_phi = bool(self.translate_enabled and block.get("learn_phi", False))
+        self.borrow_rate_warmup_epochs = max(0, int((config.get("first_order") or {}).get("borrow_rate_warmup_epochs", 0)))
+        from training.coordinate_translate import TranslatePhi
+
+        self.translate_phi = TranslatePhi(block if block else None)
         self.card_pair_loss_weight = float(loo.get("card_pair_loss_weight", 2.0))
         if self.card_pair_loss_weight < 0.0:
             raise ValueError("module_loo.card_pair_loss_weight 必须 ≥ 0")
@@ -554,6 +562,9 @@ class TransferPolicyController:
         self.exact_gate_enabled = bool(exact.get("enabled", True))
         self.exact_gate_loss_weight = float(exact.get("loss_weight", 1.0))
         self.exact_gate_deadzone = float(exact.get("deadzone", 1e-4))
+        self.exact_gate_negative_multiplier = float(exact.get("negative_multiplier", 1.0))
+        if self.exact_gate_negative_multiplier < 1.0:
+            raise ValueError("exact_gate.negative_multiplier 必须 ≥ 1")
         self.exact_gate_max_class_weight = float(exact.get("max_class_weight", 4.0))
         if self.exact_gate_loss_weight < 0.0 or self.exact_gate_deadzone < 0.0:
             raise ValueError("exact_gate.loss_weight/deadzone 必须 ≥ 0")
@@ -622,7 +633,7 @@ class TransferPolicyController:
         total = pos_s + neg_s
         cap = float(self.exact_gate_max_class_weight)
         w_pos = min(cap, max(1.0 / cap, total / (2.0 * pos_s)))
-        w_neg = min(cap, max(1.0 / cap, total / (2.0 * neg_s)))
+        w_neg = min(cap, max(1.0 / cap, total / (2.0 * neg_s) * float(self.exact_gate_negative_multiplier)))
         return w_pos, w_neg
 
     def record_exact_gate_label(self, module: str, target: float) -> None:
@@ -739,6 +750,7 @@ class TransferPolicyController:
             "card_probe_cursor": int(self._card_probe_cursor),
             "card_pair_cursor": int(self._card_pair_cursor),
             "exact_gate_counts": {module: list(value) for module, value in self._exact_gate_counts.items()},
+            "translate_phi": self.translate_phi.state_dict(),
             "kind": POLICY_KIND,
         }
 
@@ -751,27 +763,18 @@ class TransferPolicyController:
         if "key_dim" in payload and int(payload["key_dim"]) != self.key_dim:
             raise ValueError("决策网络 key_dim 与当前配置不一致")
         policy_state = dict(payload["policy"])
-        # v56→v57：共享 null_head[1] 复制到 5 个模块输出。
         weight = policy_state.get("null_head.weight")
-        bias = policy_state.get("null_head.bias")
         target_w = self.policy.null_head.weight
         if torch.is_tensor(weight) and tuple(weight.shape) != tuple(target_w.shape):
-            if int(weight.shape[0]) == 1 and int(target_w.shape[0]) == len(MODULES):
-                policy_state["null_head.weight"] = weight.repeat(len(MODULES), 1)
-                if torch.is_tensor(bias) and int(bias.numel()) == 1:
-                    policy_state["null_head.bias"] = bias.repeat(len(MODULES))
-            else:
-                raise ValueError(
-                    f"null_head 形状不兼容：checkpoint={tuple(weight.shape)} "
-                    f"current={tuple(target_w.shape)}"
-                )
+            raise ValueError(
+                f"null_head 形状不兼容：checkpoint={tuple(weight.shape)} "
+                f"current={tuple(target_w.shape)}。v6 不迁移旧决策头"
+            )
         self.policy.load_state_dict(policy_state)
         if payload.get("ap_head") is not None:
             self.ap_head.load_state_dict(payload["ap_head"])
-        # 旧 ψ 按自己的协议注入；v58 的锁只约束本版本新训和它自己的检查点。
-        if kind not in {None, POLICY_KIND}:
-            self.locked_modules = ()
-        # 优化器状态在 null_head 扩维后形状变化，跳过以免静默错位；ψ 重新累积动量。
+        if payload.get("translate_phi") is not None:
+            self.translate_phi.load_state_dict(payload["translate_phi"])
         if kind in {None, POLICY_KIND}:
             opt_state = payload.get("policy_optimizer_state") or payload.get("optimizer")
             if opt_state is not None:

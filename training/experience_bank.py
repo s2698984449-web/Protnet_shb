@@ -1103,6 +1103,12 @@ def apply_counterfactual_policy(
 
     by_module = {plan["module"]: plan for plan in plans}
     policy = controller.policy
+    if bool(getattr(policy, "translate_ap_labels", False)):
+        dead = float(policy.exact_gate_deadzone)
+        module_utilities = {
+            module: 0.0 if abs(float(value)) <= dead else float(value)
+            for module, value in module_utilities.items()
+        }
     refuse_w = float(policy.null_sign_refuse_weight)
     accept_w = float(policy.null_sign_accept_weight)
     if bool(getattr(policy, "fo_enabled", False)) and bool(getattr(policy, "fo_supervise", False)):
@@ -1438,6 +1444,7 @@ def task_signature(
     return {
         "keys": keys,
         "support_records": [record for record in limited if record["split_role"] == "SUPPORT"],
+        "reference_records": [record for record in limited if record["split_role"] == "R"],
         "support_image_ids": [view["image_id"] for view in support_views],
         "reference_image_ids": [view["image_id"] for view in reference_views],
     }
@@ -1547,18 +1554,26 @@ def counterfactual_adapt_query_loss(
     rng_cpu,
     rng_cuda,
     parts: tuple[str, ...] | None = None,
+    local_records=None,
+    translate_phi=None,
+    translate_seed: int = 0,
 ):
-    """反事实臂：恢复快照 → 注入 → Support 一步 → Query 损失。给 parts 时返回 (总, 分项和)。"""
+    """反事实臂：恢复快照 → 注入 → Support 一步 → 可选坐标转换 → Query 损失。"""
     import gc
 
+    from training.coordinate_translate import split_upstream_prior, translate_class_head_
     from training.theta0 import _add_named_delta, _mean_module_grads
 
     detector.load_state_dict(snapshot, strict=True)
     torch.set_rng_state(rng_cpu)
     if rng_cuda is not None:
         torch.cuda.set_rng_state(rng_cuda, device)
-    if borrow_named:
-        _add_named_delta(detector, borrow_named)
+    named = borrow_named
+    prior = {}
+    if local_records is not None:
+        named, prior = split_upstream_prior(borrow_named)
+    if named:
+        _add_named_delta(detector, named)
     ran = False
     for _ in range(int(settings["inner_steps"])):
         loss, grads = _mean_module_grads(detector, support_records, device, settings)
@@ -1567,6 +1582,15 @@ def counterfactual_adapt_query_loss(
         ran = True
     if not ran:
         raise AssertionError("Support 适应没有执行")
+    if local_records is not None:
+        if prior:
+            _add_named_delta(detector, prior)
+        if translate_phi is None:
+            raise ValueError("坐标转换需要 translate_phi")
+        translate_class_head_(
+            detector, local_records, device, float(settings["ignore_iou"]), translate_phi,
+            torch.Generator().manual_seed(int(translate_seed)),
+        )
     torch.set_rng_state(rng_cpu)
     if rng_cuda is not None:
         torch.cuda.set_rng_state(rng_cuda, device)
@@ -1698,6 +1722,7 @@ def module_rho_and_card_probes(
     rng_cpu,
     rng_cuda,
     loss_without_by_module: dict[str, float] | None = None,
+    goodness_fn=None,
 ) -> dict:
     """对 LOO 目标模块做同任务 ρ 配对 + 单卡/卡配对；相对「无该模块」算 Query 效用。"""
     by_module = {plan["module"]: plan for plan in plans}
@@ -1716,10 +1741,18 @@ def module_rho_and_card_probes(
         controller.policy._probe_phase = phase + 1
 
     def _adapt_and_loss(borrow: dict) -> float:
+        if goodness_fn is not None:
+            return float(goodness_fn(borrow))
         return counterfactual_adapt_query_loss(
             detector, snapshot, support_records, query_records, device, settings, alphas, borrow,
             rng_cpu=rng_cpu, rng_cuda=rng_cuda,
         )
+
+    def _utility(borrow: dict, baseline: float) -> float:
+        measured = _adapt_and_loss(borrow)
+        if goodness_fn is not None:
+            return float(measured - baseline)
+        return float(baseline - measured)
 
     def _pair_eps(utility_a: float, utility_b: float) -> float:
         nonlocal shared_eps
@@ -1773,7 +1806,7 @@ def module_rho_and_card_probes(
                 if abs(rho_a - rho_b) <= 1e-12:
                     named = _rho_named(module, rho_a, step, mix)
                     if named is not None:
-                        utility = float(loss_without - _adapt_and_loss(named))
+                        utility = _utility(named, loss_without)
                         rho_probe = {
                             "module": module, "pairwise": False,
                             "rho": float(rho_a), "utility": utility,
@@ -1783,8 +1816,8 @@ def module_rho_and_card_probes(
                     named_b = _rho_named(module, rho_b, step, mix)
                     if named_a is not None and named_b is not None:
                         # 同 RNG 下重复评价 ε 恒为 0，只评两档；死区用相对阈值。
-                        utility_a = float(loss_without - _adapt_and_loss(named_a))
-                        utility_b = float(loss_without - _adapt_and_loss(named_b))
+                        utility_a = _utility(named_a, loss_without)
+                        utility_b = _utility(named_b, loss_without)
                         eps = _pair_eps(utility_a, utility_b)
                         delta = utility_a - utility_b
                         winner = None
@@ -1821,8 +1854,8 @@ def module_rho_and_card_probes(
                 named_a = _card_named(module, rho_card, step, units[index_a])
                 named_b = _card_named(module, rho_card, step, units[index_b])
                 if named_a is not None and named_b is not None:
-                    utility_a = float(loss_without - _adapt_and_loss(named_a))
-                    utility_b = float(loss_without - _adapt_and_loss(named_b))
+                    utility_a = _utility(named_a, loss_without)
+                    utility_b = _utility(named_b, loss_without)
                     eps = _pair_eps(utility_a, utility_b)
                     card_probe = {
                         "module": module,
@@ -1845,7 +1878,7 @@ def module_rho_and_card_probes(
                             "pairwise": False,
                             "index": int(card_index),
                             "rho": float(rho_card),
-                            "utility": float(loss_without - _adapt_and_loss(named)),
+                            "utility": _utility(named, loss_without),
                         }
         if (not do_rho or rho_probe is not None) and (not do_card or card_probe is not None):
             break
@@ -1915,14 +1948,39 @@ def retrieval_fomaml_step(
     for plan in plans:
         if plan["inject"]:
             borrow.update(plan["named"])
+    translate_on = bool(getattr(controller.policy, "translate_enabled", False))
+    use_ap_labels = bool(getattr(controller.policy, "translate_ap_labels", False)) and allow_borrow
+    local_records = list(signature["support_records"]) + list(signature.get("reference_records") or [])
+    phi = getattr(controller.policy, "translate_phi", None)
+    translate_seed = sum(ord(char) for char in str(episode.get("episode_id"))) % (2 ** 31)
+    from training.coordinate_translate import phi_query_loss, split_upstream_prior, translate_class_head_
+    from training.theta0 import _add_named_delta
+
+    upstream_borrow, class_prior = split_upstream_prior(borrow) if translate_on else (borrow, {})
     inner_started = perf_counter()
     adapted = retrieval_support_adapt(
-        detector, support_records, device, settings, alphas, borrow, bank["layouts"],
+        detector, support_records, device, settings, alphas, upstream_borrow, bank["layouts"],
     )
+    if translate_on:
+        if class_prior:
+            _add_named_delta(detector, class_prior)
+        if bool(getattr(controller.policy, "translate_learn_phi", False)) and phi is not None:
+            phi_loss = phi_query_loss(
+                detector, local_records, query_records, device, float(settings["ignore_iou"]), phi,
+                torch.Generator().manual_seed(translate_seed),
+            )
+            if phi_loss is not None and bool(phi_loss.requires_grad):
+                phi.optimizer.zero_grad(set_to_none=True)
+                phi_loss.backward()
+                phi.optimizer.step()
+        translate_class_head_(
+            detector, local_records, device, float(settings["ignore_iou"]), phi,
+            torch.Generator().manual_seed(translate_seed),
+        )
     inner_seconds = perf_counter() - inner_started
     support_losses = adapted["support_losses"]
     module_delta = adapted["module_delta"]
-    leak = _borrow_leak(before, adapted["after"], borrow, module_delta)
+    leak = _borrow_leak(before, adapted["after"], upstream_borrow, module_delta)
     if leak > 1e-5:
         raise AssertionError(f"本任务增量混入了借用参数，最大绝对差 {leak}")
     inner_change = max(float(value.abs().max()) for block in module_delta.values() for value in block.values())
@@ -1970,6 +2028,9 @@ def retrieval_fomaml_step(
         loss_null = counterfactual_adapt_query_loss(
             detector, snapshot, support_records, query_records, device, settings, alphas, {},
             rng_cpu=rng_cpu, rng_cuda=rng_cuda,
+            local_records=local_records if translate_on else None,
+            translate_phi=phi,
+            translate_seed=translate_seed,
         )
     else:
         # 不借时借用臂即对照臂，省一次适配。
@@ -2014,7 +2075,49 @@ def retrieval_fomaml_step(
     utility = float(loss_null - loss_borrow)
     rho_probe = None
     card_probe = None
-    if allow_borrow and loo_modules:
+    if allow_borrow and loo_modules and use_ap_labels:
+        from training.coordinate_translate import goodness_module_utilities
+        from training.evaluation import evaluate_detector
+        from common.io import load_config, named_config_path
+
+        evaluation = dict(load_config(named_config_path("baseline.yaml"))["evaluation"])
+        evaluation["batch_size"] = 1
+
+        def _goodness(named: dict) -> float:
+            detector.load_state_dict(snapshot, strict=True)
+            torch.set_rng_state(rng_cpu)
+            if rng_cuda is not None:
+                torch.cuda.set_rng_state(rng_cuda, device)
+            upstream, prior = split_upstream_prior(named)
+            retrieval_support_adapt(
+                detector, support_records, device, settings, alphas, upstream, bank["layouts"],
+            )
+            if prior:
+                _add_named_delta(detector, prior)
+            translate_class_head_(
+                detector, local_records, device, float(settings["ignore_iou"]), phi,
+                torch.Generator().manual_seed(translate_seed),
+            )
+            detector.eval()
+            metrics = evaluate_detector(detector, [episode], adapter, device, evaluation)
+            product = f"{episode['dataset_id']}:{episode['product_id']}"
+            return float(metrics["per_product"][product]["ap50"])
+
+        part_t = perf_counter()
+        module_utilities, loo_kinds, loo_baselines = goodness_module_utilities(plans, loo_modules, _goodness)
+        gate_utilities = dict(module_utilities)
+        outer_parts["loo"] = perf_counter() - part_t
+        part_t = perf_counter()
+        probes = module_rho_and_card_probes(
+            detector, snapshot, plans, support_records, query_records, device, settings, alphas,
+            bank["layouts"], loo_modules, controller, rng_cpu=rng_cpu, rng_cuda=rng_cuda,
+            loss_without_by_module=loo_baselines, goodness_fn=_goodness,
+        )
+        outer_parts["probes"] = perf_counter() - part_t
+        rho_probe = probes.get("rho_probe")
+        card_probe = probes.get("card_probe")
+        del loo_baselines, probes
+    elif allow_borrow and loo_modules:
         part_t = perf_counter()
         module_utilities, loo_kinds, loo_baselines, gate_utilities = module_leave_one_out_utilities(
             detector, snapshot, plans, support_records, query_records, device, settings, alphas,

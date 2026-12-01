@@ -91,15 +91,8 @@ class TransferPolicyTest(unittest.TestCase):
     def test_policy_kind_rejects_old(self):
         from training.transfer_policy import COMPATIBLE_POLICY_KINDS
 
-        self.assertEqual(POLICY_KIND, "conditional_transfer_v58")
-        self.assertEqual(
-            COMPATIBLE_POLICY_KINDS,
-            frozenset({
-                "conditional_transfer_v56",
-                "conditional_transfer_v57",
-                "conditional_transfer_v58",
-            }),
-        )
+        self.assertEqual(POLICY_KIND, "conditional_transfer_v6")
+        self.assertEqual(COMPATIBLE_POLICY_KINDS, frozenset({"conditional_transfer_v6"}))
         controller = GammaController()
         self.assertEqual(controller.state_dict()["kind"], POLICY_KIND)
         with self.assertRaises(ValueError):
@@ -302,44 +295,33 @@ class TransferPolicyTest(unittest.TestCase):
         self.assertTrue(controller.policy.rho_pairwise)
         self.assertTrue(controller.policy.card_probe)
         self.assertTrue(controller.policy.card_pairwise)
-        self.assertFalse(controller.policy.probe_alternate)
+        self.assertTrue(controller.policy.probe_alternate)
         self.assertAlmostEqual(float(controller.policy.rho_deadzone_rel), 0.05, places=5)
-        self.assertAlmostEqual(float(controller.policy.null_sign_refuse_weight), 2.0, places=5)
-        self.assertAlmostEqual(float(controller.policy.null_sign_accept_weight), 1.0, places=5)
+        self.assertAlmostEqual(float(controller.policy.null_sign_refuse_weight), 0.0, places=5)
+        self.assertAlmostEqual(float(controller.policy.null_sign_accept_weight), 0.0, places=5)
         self.assertAlmostEqual(float(controller.policy.null_sign_margin), 0.5, places=5)
         self.assertAlmostEqual(float(controller.policy.card_temperature), 0.5, places=5)
         self.assertEqual(int(controller.policy.card_sparse_top_k), 0)
-        self.assertEqual(controller.policy.locked_modules, ("Backbone", "Where"))
+        self.assertEqual(controller.policy.locked_modules, ("Where", "Box"))
+        self.assertEqual(controller.policy.prior_modules, ("Class",))
+        self.assertTrue(controller.policy.translate_enabled)
+        self.assertTrue(controller.policy.translate_ap_labels)
+        self.assertEqual(int(controller.policy.borrow_rate_warmup_epochs), 2)
         self.assertEqual(int(controller.policy.policy_grad_accum_steps), 5)
         self.assertTrue(controller.policy.card_utility_credit)
         self.assertAlmostEqual(float(controller.policy.card_pair_loss_weight), 2.0, places=5)
-        self.assertTrue(controller.policy.fo_enabled)
+        self.assertFalse(controller.policy.fo_enabled)
         self.assertTrue(controller.policy.fo_feed_policy)
-        self.assertTrue(controller.policy.fo_supervise)
-        self.assertEqual(controller.policy.fo_supervise_modules, {"Backbone", "RoiFeature"})
-        self.assertTrue(controller.policy.fo_supervises("Backbone"))
+        self.assertFalse(controller.policy.fo_supervise)
+        self.assertEqual(controller.policy.fo_supervise_modules, set())
+        self.assertFalse(controller.policy.fo_supervises("Backbone"))
         self.assertFalse(controller.policy.fo_supervises("Where"))
         self.assertEqual(int(controller.policy.fo_corr_min_cards), 3)
         self.assertAlmostEqual(float(controller.policy.fo_gate_deadzone), 0.0005, places=5)
         self.assertAlmostEqual(float(controller.policy.fo_borrow_rate_min), 0.20, places=5)
         self.assertAlmostEqual(float(controller.policy.fo_borrow_rate_max), 1.0, places=5)
         self.assertAlmostEqual(float(controller.policy.fo_null_sign_scale), 0.0, places=5)
-        self.assertEqual(
-            controller.policy.fo_label_parts.get("Backbone"),
-            ("ranking", "hard_negative", "localization"),
-        )
-        self.assertEqual(
-            controller.policy.fo_label_parts.get("Class"),
-            ("ranking", "hard_negative"),
-        )
-        self.assertEqual(
-            controller.policy.fo_label_parts.get("RoiFeature"),
-            ("ranking", "hard_negative", "localization"),
-        )
-        self.assertEqual(
-            controller.policy.fo_label_parts.get("Box"),
-            ("ranking", "hard_negative", "localization"),
-        )
+        self.assertEqual(controller.policy.fo_label_parts, {})
         self.assertFalse(controller.policy.fo_inject_parts_gate)
         self.assertEqual(controller.policy.fo_gate_loss_modules, {"Backbone"})
         self.assertTrue(controller.policy.exact_gate_enabled)
@@ -348,15 +330,10 @@ class TransferPolicyTest(unittest.TestCase):
         self.assertAlmostEqual(float(controller.policy.rho_max_for("Backbone")), 0.12, places=5)
         self.assertAlmostEqual(float(controller.policy.rho_max_for("Where")), 0.30, places=5)
         self.assertAlmostEqual(float(controller.policy.rho_max_for("RoiFeature")), 0.25, places=5)
-        self.assertAlmostEqual(float(controller.policy.exact_gate_deadzone), 0.0001, places=6)
-        self.assertEqual(
-            controller.policy.fo_parts_for("Backbone"),
-            ("ranking", "hard_negative", "localization"),
-        )
-        self.assertEqual(
-            controller.policy.fo_parts_for("Class"),
-            ("ranking", "hard_negative"),
-        )
+        self.assertAlmostEqual(float(controller.policy.exact_gate_deadzone), 0.005, places=6)
+        self.assertAlmostEqual(float(controller.policy.exact_gate_negative_multiplier), 3.0, places=5)
+        self.assertIsNone(controller.policy.fo_parts_for("Backbone"))
+        self.assertIsNone(controller.policy.fo_parts_for("Class"))
         self.assertIsNone(controller.policy.fo_parts_for("Where"))
         self.assertEqual(int(controller.policy.policy.align_dim), ALIGN_FEATURE_DIM)
         self.assertEqual(tuple(controller.policy.policy.null_head.weight.shape), (5, 128))
@@ -484,6 +461,7 @@ class TransferPolicyTest(unittest.TestCase):
         key = torch.tensor([4.0, 0.0, 0.0, 0.0])
 
         def _rho_after(pair_probe):
+            torch.manual_seed(0)
             controller = GammaController()
             controller.policy.policy_grad_accum_steps = 1
             with torch.no_grad():
@@ -499,13 +477,11 @@ class TransferPolicyTest(unittest.TestCase):
             )
             return before, float(plan2["rho"].detach())
 
-        # Backbone rho_max=0.12，初始 ρ≈0.06；0.10 优于 0.04 → ρ 应上调
         before, after = _rho_after({
             "module": "Backbone", "pairwise": True,
             "rho_a": 0.04, "utility_a": 0.03, "rho_b": 0.10, "utility_b": 0.08, "eps": 0.01,
         })
         self.assertGreater(after, before)
-        # 0.04 优于 0.10 → ρ 应下调
         before, after = _rho_after({
             "module": "Backbone", "pairwise": True,
             "rho_a": 0.04, "utility_a": 0.08, "rho_b": 0.10, "utility_b": 0.03, "eps": 0.01,
@@ -643,24 +619,15 @@ class TransferPolicyTest(unittest.TestCase):
         fresh.load_state_dict(state)
         self.assertEqual(fresh.policy._exact_gate_counts["Backbone"], [9, 0])
 
-    def test_v56_null_head_migrates_to_per_module(self):
+    def test_v6_rejects_previous_policy(self):
         controller = GammaController()
         payload = controller.state_dict()
-        inner = dict(payload["policy_state"])
-        hidden = int(controller.policy.policy.null_head.weight.shape[1])
-        inner["kind"] = "conditional_transfer_v56"
-        inner["policy"] = dict(inner["policy"])
-        inner["policy"]["null_head.weight"] = torch.randn(1, hidden)
-        inner["policy"]["null_head.bias"] = torch.tensor([0.25])
-        payload["kind"] = "conditional_transfer_v56"
-        payload["policy_state"] = inner
+        payload["kind"] = "conditional_transfer_v58"
+        payload["policy_state"] = dict(payload["policy_state"])
+        payload["policy_state"]["kind"] = "conditional_transfer_v58"
         fresh = GammaController()
-        fresh.load_state_dict(payload)
-        self.assertEqual(tuple(fresh.policy.policy.null_head.weight.shape), (5, hidden))
-        self.assertTrue(torch.allclose(
-            fresh.policy.policy.null_head.bias, torch.full((5,), 0.25),
-        ))
-        self.assertEqual(fresh.policy.locked_modules, ())
+        with self.assertRaises(ValueError):
+            fresh.load_state_dict(payload)
 
     def test_amplitude_term_does_not_push_card_logits(self):
         controller = GammaController()
@@ -729,13 +696,13 @@ class TransferPolicyTest(unittest.TestCase):
             {module: 1.0 for module in MODULES},
         )
         by_mod = {plan["module"]: plan for plan in plans}
-        for module in ("Backbone", "Where"):
+        for module in ("Where", "Box"):
             self.assertFalse(by_mod[module]["inject"])
             self.assertTrue(by_mod[module]["locked"])
             self.assertEqual(float(by_mod[module]["borrow_gate"].detach()), 0.0)
+        self.assertTrue(by_mod["Backbone"]["inject"])
         slot = controller.policy.key_dim + 2
         upstream = by_mod["RoiFeature"]["upstream_state"]
-        self.assertEqual(float(upstream[slot - 1]), 0.0)
         self.assertEqual(float(upstream[2 * slot - 1]), 0.0)
 
     def test_amplitude_updates_rho_not_the_gate(self):

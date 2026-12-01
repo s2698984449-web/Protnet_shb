@@ -1698,9 +1698,13 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                 f"best_epoch={best_epoch}{val_txt} stall={stall} borrow_rate={borrow_txt}",
                 flush=True,
             )
+            warmup_epochs = 0 if gamma_controller is None else int(
+                getattr(gamma_controller.policy, "borrow_rate_warmup_epochs", 0)
+            )
             if (
                 gamma_controller is not None
                 and allow_borrow
+                and epoch > warmup_epochs
                 and borrow_rate is not None
                 and (
                     float(borrow_rate) < float(gamma_controller.policy.fo_borrow_rate_min)

@@ -11,39 +11,12 @@ from time import perf_counter
 
 import torch
 
+from training.coordinate_translate import cap_background, fit_class_margin_, solve_class_margin
 from training.retrieval_memory import MODULES
 
 RIDGE_BIAS_SCALE = 0.01
 NEGATIVE_TO_POSITIVE = 4
 AP_DEADZONE = 0.01
-
-
-def solve_class_margin(
-    features: torch.Tensor,
-    labels: torch.Tensor,
-    margin_w: torch.Tensor,
-    margin_b: torch.Tensor,
-    lam: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """从当前分类间隔出发，用本地正负样本解出修正后的间隔。不写回检测器。"""
-    if lam < 0.0:
-        raise ValueError("ridge λ 必须 ≥ 0")
-    fg = labels.reshape(-1) > 0
-    if int(fg.sum()) < 1 or int((~fg).sum()) < 1:
-        raise ValueError("翻译分类头需要同时有前景框和背景框")
-    design = features.detach().float()
-    positive = fg.to(device=design.device)
-    target = torch.where(positive, torch.ones(design.shape[0]), -torch.ones(design.shape[0]))
-    base_w = margin_w.detach().float().reshape(-1).to(design.device)
-    base_b = margin_b.detach().float().reshape(()).to(design.device)
-    residual = target - (design @ base_w + base_b)
-    matrix = torch.cat([design, torch.ones(design.shape[0], 1, device=design.device)], dim=1)
-    gram = matrix.transpose(0, 1) @ matrix
-    scale = float(design.pow(2).mean().clamp_min(1e-8)) * int(design.shape[0])
-    regularizer = torch.eye(gram.shape[0], device=gram.device)
-    regularizer[-1, -1] = RIDGE_BIAS_SCALE
-    solved = torch.linalg.solve(gram + float(lam) * scale * regularizer, matrix.transpose(0, 1) @ residual)
-    return base_w + solved[:-1], base_b + solved[-1]
 
 
 def binary_auc(positive: torch.Tensor, negative: torch.Tensor) -> float | None:
@@ -54,16 +27,6 @@ def binary_auc(positive: torch.Tensor, negative: torch.Tensor) -> float | None:
         return None
     diff = pos[:, None] - neg[None, :]
     return float((diff > 0).float().mean() + 0.5 * (diff == 0).float().mean())
-
-
-def margin_gap(features: torch.Tensor, labels: torch.Tensor, margin_w: torch.Tensor, margin_b: torch.Tensor) -> float | None:
-    """正样本平均间隔减去负样本平均间隔。缺一类时无法比较。"""
-    fg = labels.reshape(-1) > 0
-    if int(fg.sum()) < 1 or int((~fg).sum()) < 1:
-        return None
-    design = features.detach().float()
-    scores = design @ margin_w.detach().float().reshape(-1).to(design.device) + margin_b.detach().float().to(design.device)
-    return float(scores[fg.to(scores.device)].mean() - scores[~fg.to(scores.device)].mean())
 
 
 def support_loo_gap(
@@ -106,34 +69,6 @@ def support_loo_gap(
     if not gaps:
         return None
     return float(sum(gaps) / len(gaps))
-
-
-def fit_class_margin_(predictor, features: torch.Tensor, labels: torch.Tensor, lam: float) -> float:
-    """把分类间隔沿本地正负样本做一次岭回归修正。返回修正后的正负间隔差。"""
-    weight = predictor.cls_score.weight
-    bias = predictor.cls_score.bias
-    updated_w, updated_b = solve_class_margin(
-        features, labels, weight[1] - weight[0], bias[1] - bias[0], lam,
-    )
-    with torch.no_grad():
-        weight[1].copy_((updated_w / 2).to(dtype=weight.dtype))
-        weight[0].copy_((-updated_w / 2).to(dtype=weight.dtype))
-        bias[1].copy_((updated_b / 2).to(dtype=bias.dtype))
-        bias[0].copy_((-updated_b / 2).to(dtype=bias.dtype))
-    return margin_gap(features, labels, updated_w, updated_b)
-
-
-def cap_background(features: torch.Tensor, labels: torch.Tensor, ratio: int, generator: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
-    """背景框多于前景的 ratio 倍时随机留下一部分，避免岭回归被背景淹没。"""
-    fg = labels.reshape(-1) > 0
-    keep_fg = torch.where(fg)[0]
-    keep_bg = torch.where(~fg)[0]
-    quota = max(int(keep_fg.numel()) * int(ratio), 1)
-    if int(keep_bg.numel()) > quota:
-        choice = torch.randperm(int(keep_bg.numel()), generator=generator)[:quota]
-        keep_bg = keep_bg[choice]
-    chosen = torch.cat([keep_fg, keep_bg])
-    return features[chosen], labels.reshape(-1)[chosen]
 
 
 def sign_defined(delta: float, deadzone: float = AP_DEADZONE) -> int | None:
