@@ -114,6 +114,24 @@ def main() -> None:
         "--max-episodes", type=int, default=0,
         help="只跑前若干条，0 表示该 split 全部。用于冒烟",
     )
+    holdout.add_argument(
+        "--coordinate-probe", action="store_true",
+        help="P0：冻结底座上比较直接相加与翻译后的下游 AP 变号，不训练",
+    )
+    holdout.add_argument(
+        "--experience-bank", type=Path, default=None,
+        help="坐标探针使用的经验库目录",
+    )
+    holdout.add_argument("--probe-rho", type=float, default=0.1, help="坐标探针注入强度 ρ")
+    holdout.add_argument("--ridge-lambda", type=float, default=1.0, help="分类头翻译的岭回归强度")
+    holdout.add_argument(
+        "--support-loo", action="store_true",
+        help="坐标探针改用 Support 留一分数，只比较翻译臂和 K1",
+    )
+    holdout.add_argument(
+        "--translation-ablation", action="store_true",
+        help="翻译链消融：借多少、组合、适应步、分类翻译和框修正",
+    )
 
     rpn = commands.add_parser("diagnose-rpn", help="诊断 RPN 各阶段覆盖")
     rpn.add_argument("--checkpoint", type=Path, required=True)
@@ -164,6 +182,18 @@ def main() -> None:
                 max_families=args.max_families or None,
                 tasks_per_family=args.tasks_per_family or None,
             )
+    elif args.command == "holdout" and args.coordinate_probe:
+        from training.coordinate_probe import run_coordinate_probe
+
+        if args.experience_bank is None:
+            raise ValueError("坐标探针需要 --experience-bank")
+        run_coordinate_probe(
+            args.supervised, args.fomaml, args.experience_bank, args.run_name,
+            device=args.device, max_episodes=int(args.max_episodes or 0),
+            rho=float(args.probe_rho), ridge_lambda=float(args.ridge_lambda),
+            support_loo=bool(args.support_loo),
+            ablation=bool(args.translation_ablation),
+        )
     elif args.command == "holdout":
         run_holdout(
             args.supervised, args.fomaml, args.run_name, args.device, args.decode_workers,
