@@ -49,6 +49,18 @@ description: >-
 - 训练评价：`python scripts/train.py`（`b0` / `theta0` / `fomaml` / `holdout` / `experience-bank` 等）
 - 测试登记：`doc/test.md`；清理前核对该清单中已授权删除项
 
+## 结果汇报口径
+
+知识迁移的主指标是**完整策略相对纯 K1 的 AP50 差值**。完整策略指 ψ 决定的上游借用，加上 Class 先验和坐标转换。纯 K1 是不注入任何经验卡、只做 Support 一步。坐标系转换和 Class 先验算在这次改进里面，不从主差值里扣掉。
+
+以后汇报 Meta-Val、留出和实验记录，都按这个顺序：
+
+1. 先报主差值：`完整策略 AP50 − 纯 K1 AP50`。
+2. 同时报纯 K1 的绝对 AP50，说明这个差值落在什么底数上。
+3. 策略自己的绝对 AP50 可以报，但必须和纯 K1、主差值放在一起。不单独甩一个 mAP。
+
+`Class+Trans`、固定 Top-1 Backbone 以及它们相对策略的差，只用于看增益从哪一段来、有没有躲开大回撤。这些对照不代替主指标。选模仍用 6 产品等权的策略绝对 AP50；对外报收益用同一批样本上的「策略 − 纯 K1」。5 族等权另列，不和 6 产品均值相加。
+
 ## 协议硬约束（摘要）
 
 - 训练前依次校验：`load_verified_group_split()` → `load_verified_research_splits()` → `load_verified_episode_groups()` →（检测器）`verify_frozen_episode_artifacts()`；失败即停。

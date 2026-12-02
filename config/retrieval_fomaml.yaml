@@ -21,17 +21,27 @@ min_members_for_ties: 5
 # Class 不进 Support 一步，只作为闭式分类头的先验。
 locked_modules: [Where, Box]
 prior_modules: [Class]
+# Class 先验固定用相似度最高的一张卡，强度与 P0 探针一致；不进 ψ 轮换。
+prior_rho: 0.1
+# 首轮不把旧损失效用和在线兼容分喂进 ψ。训练、验证、留出都读同一份中性输入。
+neutral_bank_features: true
 translate:
   enabled: true
   ap_labels: true
-  learn_phi: true
+  # H1：冻结到已验证的 P0 精确端点，不再由错位 margin_ranking_loss 更新 φ。
+  learn_phi: false
   ridge_lambda: 1.0
   beta: 1.0
   positive_weight: 1.0
-  hard_negative_fraction: 0.5
+  hard_negative_fraction: 0.0
   negative_to_positive: 4
+  # random：与 P0 探针同一套随机截断。
+  negative_keep: random
+  hard_negative_top_k: 8
   bias_scale: 0.01
   phi_lr: 0.05
+  # 取消 φ 暖身，第 1 轮第 1 条起更新 ψ。
+  phi_warmup_epochs: 0
 # 条件化迁移 v5.4：v5.3 + Backbone 分项一阶标签 / 注入否决。
 rho_max: 0.3
 # v5.6：Backbone 梯度范数最大且经 FPN 级联放大（消融 6/6 有害），单独收紧 ρ 上限防 AP75 回撤。
@@ -57,7 +67,7 @@ module_loo:
   # 卡片：保留单卡相对 Null；≥2 张时再做轻量配对排序。
   card_probe: true
   card_pairwise: true
-  # v5.5：每步同时探 ρ 与卡（约 +25% 时间），选卡信号翻倍；卡探针效用回写卡片 utility。
+  # 每模块单独交替 ρ / 卡，避免和 LOO 的 Backbone↔RoiFeature 轮换绑死。
   probe_alternate: true
   # Null 符号边际：U≤0 推过 +margin（拒借权重大），U>0 推过 −margin。
   # v6 的开关只由翻译后的 ΔAP50 精确门控学习，不再用损失符号推 null_logit。
@@ -87,24 +97,41 @@ first_order:
   gate_deadzone: 0.0005
   # supervise=true 时乘到 null_sign_*_weight 上；0=关掉符号边际。
   null_sign_scale: 0.0
-  # 每轮 Borrow 率（未锁模块的 Borrow/(Borrow+Null)）越界则早停。
-  # 上限 1：三个头模块可以同时开，不再被 0.95 误伤。
+  # 每轮 Borrow 率（未锁模块的 Borrow/(Borrow+Null)）越界只打警告，默认不早停。
+  # v5.6 / v5.8 曾用下限 0.20 把尚未学开的 ψ 直接砍掉。
   borrow_rate_min: 0.20
   borrow_rate_max: 1.0
-  # 前两轮借用率本来就低，不拿它早停。
-  borrow_rate_warmup_epochs: 2
+  borrow_rate_stop: false
+  # 取消 φ 暖身后第 1 轮即训 ψ，仅告警不早停。
+  borrow_rate_warmup_epochs: 1
   label_parts: {}
   # 注入前分项一阶否决：只读 Support 梯度（v5.4 读 Query 属留出泄漏，已废）；默认关，交给 ψ 学。
   inject_parts_gate: false
 # v5.5 主门控监督：本步 LOO/Add-One 精确效用的符号直接训练 null_logit。
 # label_parts 中的模块用分项损失算同一反事实差；跨步按模块正负频次再平衡。
-exact_gate:
+# H2：按条在 {不借上游, bb0, bb1, roi0, roi1} 五选一；标签是整套 Query AP。
+# 开启后训练跳过单模块 LOO/exact_gate 与 ρ/卡探针；推理互斥只开一套。
+package_select:
   enabled: true
+  rho: 0.1
+  slots: 2
+  deadzone: 0.005
+  loss_weight: 1.0
+  # 与 exact_gate 同口径：w = min(最优−次优, cap) / scale
+  weight_mode: magnitude
+  magnitude_cap: 0.10
+  magnitude_scale: 0.02
+exact_gate:
+  # package_select 开启时本块不参与训练；保留配置便于回退 H1。
+  enabled: false
   # 回调至 0.8 + policy_adam_lr=0.001：避免 v5.6 6 倍过猛步长把 null_head.bias 推入全拒饱和区。
   loss_weight: 0.8
   deadzone: 0.005
-  # 大回撤比小收益更贵：拒借标签再乘这一倍，并且不超过 max_class_weight。
-  negative_multiplier: 3.0
+  # H1：正负对称幅度加权 w = min(|U|, 0.10) / 0.02（最大 5），关闭 3x 拒借与频次类权重。
+  weight_mode: magnitude
+  magnitude_cap: 0.10
+  magnitude_scale: 0.02
+  negative_multiplier: 1.0
   max_class_weight: 4.0
 ap_utility:
   # 默认隔离：不进主决策损失；every_n=0 关闭训练步。符号一致率留给 Meta-Val/诊断。
@@ -112,9 +139,11 @@ ap_utility:
   every_n_steps: 0
   hidden: 64
 policy_hidden: 128
+# 先看实际硬门 p_null 分布再决定是否下偏。0.5 表示 bias=0，不预先翻成全开。
+null_p_init: 0.50
 # 配合两阶段解耦（冻结 θ 专训 ψ）恢复温和步长，防止门控过早饱和。
 policy_adam_lr: 0.001
-# v5.7：每 5 步累积一次 ψ 更新，降低单模块 LOO 标签噪声。
+# 每 5 步一更。约 7×58/5 ≈ 81 次。决策不动再单独比每 2 步，累积仍除以步数。
 policy_grad_accum_steps: 5
 # 默认回写卡效用；--freeze-theta 训练时自动关闭（损失效用与 AP 反号）。
 card_utility_credit: true

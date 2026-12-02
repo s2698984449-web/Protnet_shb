@@ -989,6 +989,78 @@ def _save_metrics(path: Path, result: dict) -> None:
         handle.write((json.dumps(result, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
 
 
+def _summarize_gate_pairs(pairs: list[dict], deadzone: float) -> dict:
+    """按模块统计 (1-p_null, U) 排序、有效样本数、错拒正收益量与避开负收益量。"""
+    def _rank(vals: list[float]) -> list[float]:
+        indexed = sorted(enumerate(vals), key=lambda item: item[1])
+        ranks = [0.0] * len(vals)
+        i = 0
+        while i < len(indexed):
+            j = i
+            while j + 1 < len(indexed) and indexed[j + 1][1] == indexed[i][1]:
+                j += 1
+            avg_r = 0.5 * (i + j) + 1.0
+            for k in range(i, j + 1):
+                ranks[indexed[k][0]] = avg_r
+            i = j + 1
+        return ranks
+
+    def _spearman(xs: list[float], ys: list[float]) -> tuple[float | None, str | None]:
+        if len(xs) < 2:
+            return None, "too_few_samples"
+        if len(set(xs)) < 2 or len(set(ys)) < 2:
+            return None, "undefined_constant_score_or_label"
+        rx, ry = _rank(xs), _rank(ys)
+        mx = sum(rx) / len(rx)
+        my = sum(ry) / len(ry)
+        num = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
+        den = (sum((a - mx) ** 2 for a in rx) * sum((b - my) ** 2 for b in ry)) ** 0.5
+        if den <= 1e-12:
+            return None, "undefined_constant_score_or_label"
+        return float(num / den), None
+
+    def _auc(scores: list[float], pos_flags: list[bool]) -> tuple[float | None, str | None]:
+        pos = [s for s, flag in zip(scores, pos_flags) if flag]
+        neg = [s for s, flag in zip(scores, pos_flags) if not flag]
+        if not pos or not neg:
+            return None, "undefined_single_class"
+        if len(set(scores)) < 2:
+            return None, "undefined_constant_score_or_label"
+        wins = 0.0
+        for p in pos:
+            for n in neg:
+                if p > n:
+                    wins += 1.0
+                elif p == n:
+                    wins += 0.5
+        return float(wins / (len(pos) * len(neg))), None
+
+    by_mod: dict[str, list[dict]] = {}
+    for item in pairs:
+        by_mod.setdefault(str(item["module"]), []).append(item)
+    out = {}
+    for module, rows in sorted(by_mod.items()):
+        eff = [r for r in rows if abs(float(r["utility"])) > float(deadzone)]
+        xs = [float(r["open_prob"]) for r in eff]
+        ys = [float(r["utility"]) for r in eff]
+        flags = [float(r["utility"]) > 0.0 for r in eff]
+        sp, sp_note = _spearman(xs, ys)
+        auc, auc_note = _auc(xs, flags)
+        missed_pos = sum(float(r["utility"]) for r in eff if float(r["utility"]) > 0.0 and not r.get("autonomous_open"))
+        avoided_neg = sum(-float(r["utility"]) for r in eff if float(r["utility"]) < 0.0 and not r.get("autonomous_open"))
+        out[module] = {
+            "total": len(rows),
+            "effective": len(eff),
+            "spearman": sp,
+            "spearman_note": sp_note,
+            "auc": auc,
+            "auc_note": auc_note,
+            "missed_positive_gain": float(missed_pos),
+            "avoided_negative_loss": float(avoided_neg),
+        }
+    return out
+
+
 def _train(detector, adapter, episodes, provenance, run_dir, device, resume_state=None):
     from statistics import mean
 
@@ -1193,7 +1265,22 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                     f"FOMAML 从 init_checkpoint 同步模块学习率：{Path(meta['init_checkpoint']).name}",
                     flush=True,
                 )
+            else:
+                print(
+                    f"FOMAML 警告：init_checkpoint 没有 inner_lr_state，α 用配置初值 {meta['inner_lr']}",
+                    flush=True,
+                )
             del init_payload
+        alpha_now = None
+        if inner_lr_controller is not None:
+            alpha_now, _hits = inner_lr_controller.current()
+        detector_source = Path(meta["init_checkpoint"]).name if meta.get("init_checkpoint") else Path(provenance["supervised_theta0"]).name
+        print(
+            f"FOMAML 底座：协议父={Path(provenance['supervised_theta0']).name} "
+            f"检测器={detector_source} freeze_theta={bool(meta.get('freeze_theta'))} "
+            f"α={alpha_now if alpha_now is not None else meta['inner_lr']}",
+            flush=True,
+        )
         held_theta0 = load_checkpoint(provenance["supervised_theta0"])
         theta0_weights = held_theta0["model"]
         del held_theta0
@@ -1258,10 +1345,14 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
         if gamma_controller is not None:
             # 冻结诊断：损失卡效用与 AP 反号，停回写以免污染 ψ 输入特征。
             gamma_controller.policy.card_utility_credit = False
+            null_p = float(getattr(gamma_controller.policy, "null_p_init", 0.5))
             print(
                 f"FOMAML 冻结模式：关闭损失卡效用回写；ψ 累积步="
                 f"{int(gamma_controller.policy.policy_grad_accum_steps)}；"
-                f"选卡="
+                f"p_null初值={null_p:.2f}；"
+                f"借用率越界="
+                + ("早停" if bool(getattr(gamma_controller.policy, "fo_borrow_rate_stop", False)) else "只警告")
+                + "；选卡="
                 + (
                     "全 Softmax"
                     if int(gamma_controller.policy.card_sparse_top_k) <= 0
@@ -1285,6 +1376,16 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                 print(f"FOMAML epoch={epoch} outer_lr={current_outer_lr:.6f}", flush=True)
             order = list(episodes)
             random.Random(seed + epoch).shuffle(order)
+            if gamma_controller is not None and epoch == 1 and int(cursor.get("index") or 0) == 0:
+                accum = max(1, int(gamma_controller.policy.policy_grad_accum_steps))
+                warmup = int(getattr(gamma_controller.policy, "phi_warmup_epochs", 0) or 0)
+                active = max(0, int(meta["epochs"]) - warmup)
+                per_epoch = (len(order) + accum - 1) // accum
+                print(
+                    f"FOMAML ψ 预计约 {active * per_epoch} 次更新"
+                    f"（暖身 {warmup} 轮后 {active} 轮 × {len(order)} 步 / {accum}）",
+                    flush=True,
+                )
             if cursor["pending_close"] and epoch == cursor["epoch"]:
                 if not isinstance(current, dict) or current.get("epoch") != epoch:
                     raise RuntimeError("断点缺少本轮已完成的任务记录")
@@ -1412,6 +1513,10 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                     if retrieval_bank is not None:
                         _fomaml_phase(trace, "检索")
                         # 条件化协议：Null 进 Softmax；allow_borrow=False 仅用于公平 K1 对照训练。
+                        meta["epoch"] = int(epoch)
+                        theta_before = _state_sha256(_state_snapshot(initializer.module)) if meta.get("v6_diagnose") else None
+                        if meta.get("v6_diagnose") and device.type == "cuda":
+                            torch.cuda.reset_peak_memory_stats(device)
                         step = retrieval_fomaml_step(
                             initializer.module, optimizer, support_records, query_records, episode,
                             retrieval_bank, gamma_controller, device, meta, allow_borrow=allow_borrow,
@@ -1421,6 +1526,39 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                             extra_caches=[run_dir / "feature_cache"],
                             freeze_theta=freeze_theta,
                         )
+                        if meta.get("v6_diagnose"):
+                            theta_after = _state_sha256(_state_snapshot(initializer.module))
+                            peak = None
+                            if device.type == "cuda":
+                                peak = float(torch.cuda.max_memory_allocated(device) / (1024 * 1024))
+                            report = {
+                                "episode_id": episode["episode_id"],
+                                "theta_sha_before": theta_before,
+                                "theta_sha_after": theta_after,
+                                "theta_unchanged": theta_before == theta_after,
+                                "init_checkpoint": meta.get("init_checkpoint") or "",
+                                "inner_lr_before": step.get("inner_lr_before"),
+                                "peak_memory_mb": peak,
+                                "query_ap50": step.get("query_ap50"),
+                                "phi_update": step.get("phi_update"),
+                                "translate": step.get("translate"),
+                                "diagnose_replay": step.get("diagnose_replay"),
+                                "exact_gate_stats": step.get("exact_gate_stats"),
+                                "module_utilities": step.get("module_utilities"),
+                                "module_choices": step.get("module_choices"),
+                                "psi_gate": step.get("psi_gate"),
+                                "null_probability": step.get("null_probability"),
+                                "policy_step": step.get("policy_step"),
+                                "rho_probe": step.get("rho_probe"),
+                                "card_probe": step.get("card_probe"),
+                                "inner_seconds": step.get("inner_seconds"),
+                                "outer_seconds": step.get("outer_seconds"),
+                                "outer_parts": step.get("outer_parts"),
+                            }
+                            print("V6 单条诊断 " + json.dumps(report, ensure_ascii=False, default=str), flush=True)
+                            result["v6_diagnose"] = report
+                            result["complete"] = True
+                            return result
                         prescreen_seconds = step.pop("retrieval_seconds")
                         borrowed = {}
                         choices = step["module_choices"]
@@ -1525,6 +1663,18 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                     "episode_id": episode["episode_id"], "support_views": len(support_records),
                     "query_views": len(query_records), **step,
                 })
+                policy_step = step.get("policy_step")
+                if policy_step:
+                    pn = step.get("null_probability") or {}
+                    print(
+                        f"FOMAML ψ.step={policy_step['step']} lr={float(policy_step['lr']):.5f} "
+                        f"Δ={float(policy_step['delta_l1']):.4g} "
+                        f"bias_Δ={float(policy_step.get('null_bias_delta') or 0.0):.4g} "
+                        f"p_null(更新前) BB={float(pn.get('Backbone') or float('nan')):.3f} "
+                        f"Roi={float(pn.get('RoiFeature') or float('nan')):.3f} "
+                        f"bias={policy_step.get('null_bias')}",
+                        flush=True,
+                    )
                 if meta["pilot"] or result["global_step"] == 1 or result["global_step"] % log_every == 0:
                     from training.retrieval_memory import MODULES as _LOG_MODULES
 
@@ -1533,9 +1683,14 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                         for name in _LOG_MODULES
                     )
                     seconds = step["seconds"]
+                    ap_txt = (
+                        f"query_ap50={step['query_ap50']:.4f} "
+                        if step.get("query_ap50") is not None else
+                        f"query_detection={step['query_detection_loss']:.6f} "
+                    )
                     print(
                         f"FOMAML epoch={epoch} step={result['global_step']} "
-                        f"query_detection={step['query_detection_loss']:.6f} init={brief} "
+                        f"{ap_txt}init={brief} "
                         f"sec prescreen={seconds['prescreen']:.2f} backbone={seconds['backbone']:.2f} "
                         f"where={seconds['where']:.2f} roi={seconds['roi_feature']:.2f} "
                         f"box={seconds['box']:.2f} class={seconds['class']:.2f} "
@@ -1622,14 +1777,176 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
             current["query_detection_mean"] = epoch_loss
             borrow_rate = None
             if gamma_controller is not None:
-                from training.transfer_policy import epoch_borrow_rate
+                from training.transfer_policy import epoch_borrow_report, summarize_probe_cells
 
-                gamma_controller.policy.flush_policy_grads()
-                borrow_rate = epoch_borrow_rate(
-                    current["episodes"],
-                    skip_modules=tuple(getattr(gamma_controller.policy, "locked_modules", ()) or ()),
+                flushed = gamma_controller.policy.flush_policy_grads()
+                if flushed:
+                    print(
+                        f"FOMAML ψ.flush={flushed['step']} lr={float(flushed['lr']):.5f} "
+                        f"Δ={float(flushed['delta_l1']):.4g} "
+                        f"bias_Δ={float(flushed.get('null_bias_delta') or 0.0):.4g} "
+                        f"bias={flushed.get('null_bias')}",
+                        flush=True,
+                    )
+                skip_rate = tuple(getattr(gamma_controller.policy, "locked_modules", ()) or ()) + tuple(
+                    getattr(gamma_controller.policy, "prior_modules", ()) or ()
                 )
+                borrow_report = epoch_borrow_report(
+                    current["episodes"],
+                    skip_modules=skip_rate,
+                    autonomous_modules=("Backbone", "RoiFeature"),
+                )
+                borrow_rate = borrow_report["rate"]
                 current["borrow_rate"] = borrow_rate
+                current["borrow_report"] = borrow_report
+                current["probe_cells"] = summarize_probe_cells(current["episodes"])
+                label_stats = {}
+                singular = 0
+                translated = 0
+                r_before = r_after = r_top = r_kept = 0
+                p_null_values = {"Backbone": [], "RoiFeature": []}
+                phi_upstream = {"Backbone": 0, "RoiFeature": 0, "both": 0, "neither": 0, "episodes": 0}
+                policy_steps = []
+                for row in current["episodes"]:
+                    for module, stats in (row.get("exact_gate_stats") or {}).items():
+                        bucket = label_stats.setdefault(
+                            module, {
+                                "positive": 0, "negative": 0, "deadzone": 0, "skipped": 0,
+                                "effective": 0, "pos_weight_sum": 0.0, "neg_weight_sum": 0.0, "capped": 0,
+                            },
+                        )
+                        for key in ("positive", "negative", "deadzone", "skipped", "effective", "capped"):
+                            bucket[key] += int((stats or {}).get(key) or 0)
+                        for key in ("pos_weight_sum", "neg_weight_sum"):
+                            bucket[key] += float((stats or {}).get(key) or 0.0)
+                    trans = row.get("translate") or {}
+                    if trans:
+                        translated += 1
+                        if trans.get("singular") or trans.get("reason") == "singular":
+                            singular += 1
+                        r_before += int(trans.get("reference_negative_before_cap") or 0)
+                        r_after += int(trans.get("reference_negative_after_cap") or 0)
+                        r_top += int(trans.get("reference_topk") or 0)
+                        r_kept += int(trans.get("reference_topk_kept") or 0)
+                    probs = row.get("null_probability") or {}
+                    for module in p_null_values:
+                        if module in probs:
+                            p_null_values[module].append(float(probs[module]))
+                    injected = row.get("injected") or {}
+                    bb = bool(injected.get("Backbone"))
+                    roi = bool(injected.get("RoiFeature"))
+                    phi_upstream["episodes"] += 1
+                    phi_upstream["Backbone"] += int(bb)
+                    phi_upstream["RoiFeature"] += int(roi)
+                    phi_upstream["both"] += int(bb and roi)
+                    phi_upstream["neither"] += int((not bb) and (not roi))
+                    if row.get("policy_step"):
+                        policy_steps.append(row["policy_step"])
+                if flushed:
+                    policy_steps.append(flushed)
+                all_gate_pairs = []
+                grad_norm_buckets: dict[str, list[float]] = {}
+                for row in current["episodes"]:
+                    all_gate_pairs.extend(row.get("gate_pairs") or [])
+                    for g_name, g_val in (row.get("loss_grad_norms") or {}).items():
+                        grad_norm_buckets.setdefault(str(g_name), []).append(float(g_val))
+                current["gate_ranking"] = _summarize_gate_pairs(
+                    all_gate_pairs,
+                    float(getattr(gamma_controller.policy, "exact_gate_deadzone", 0.005)),
+                )
+                current["loss_grad_norms"] = {
+                    name: float(sum(vals) / len(vals)) if vals else 0.0
+                    for name, vals in grad_norm_buckets.items()
+                }
+                current["exact_gate_stats"] = label_stats
+                current["translate_singular_rate"] = None if translated <= 0 else float(singular) / float(translated)
+                current["p_null"] = {
+                    module: None if not values else {
+                        "n": len(values),
+                        "mean": float(sum(values) / len(values)),
+                        "min": float(min(values)),
+                        "max": float(max(values)),
+                        "open": sum(1 for value in values if value < 0.5),
+                    }
+                    for module, values in p_null_values.items()
+                }
+                current["phi_upstream"] = phi_upstream
+                current["policy_steps"] = len(policy_steps)
+                if label_stats:
+                    parts = []
+                    for module, stats in label_stats.items():
+                        labeled = int(stats["positive"]) + int(stats["negative"])
+                        dead = int(stats["deadzone"])
+                        total = labeled + dead
+                        dz = 0.0 if total <= 0 else float(dead) / float(total)
+                        parts.append(
+                            f"{module}+{stats['positive']}/-{stats['negative']}/dz={dz:.2f}"
+                        )
+                    print(
+                        f"FOMAML epoch={epoch} 精确标签[{','.join(parts)}] "
+                        f"singular={singular}/{translated} "
+                        f"R负框 {r_before}->{r_after} top8保留 {r_kept}/{r_top}",
+                        flush=True,
+                    )
+                rate_parts = []
+                for module, bucket in (borrow_report.get("modules") or {}).items():
+                    rate = "-" if bucket["rate"] is None else f"{bucket['rate']:.3f}"
+                    rate_parts.append(
+                        f"{module}={rate}(+{bucket['borrow']}/-{bucket['null']}/empty={bucket['empty']})"
+                    )
+                closed_after_borrow = 0
+                closed_total = 0
+                for row in current["episodes"]:
+                    chosen = row.get("module_choices") or {}
+                    for module in row.get("force_closed") or []:
+                        closed_total += 1
+                        if chosen.get(module) == "Borrow":
+                            closed_after_borrow += 1
+                current["force_closed"] = {
+                    "n": closed_total,
+                    "after_autonomous_borrow": closed_after_borrow,
+                }
+                print(
+                    f"FOMAML epoch={epoch} 自主借用[{','.join(rate_parts) or '-'}] "
+                    f"empty={borrow_report['empty']} "
+                    f"强关={closed_total}（其中自主Borrow后强关={closed_after_borrow}）",
+                    flush=True,
+                )
+                cell_parts = [
+                    f"{name} {slot['labeled']}/{slot['probes']}"
+                    for name, slot in (current["probe_cells"] or {}).items()
+                    if slot["probes"] or name.split(":")[0] in ("Backbone", "RoiFeature")
+                ]
+                if epoch <= int(getattr(gamma_controller.policy, "phi_warmup_epochs", 0) or 0):
+                    print(
+                        f"FOMAML epoch={epoch} 第1轮只看 p_null 与 φ上游组合；"
+                        "探针四格和 ψ 更新从第2轮起才有意义",
+                        flush=True,
+                    )
+                print(f"FOMAML epoch={epoch} 探针四格(死区外/次数)[{','.join(cell_parts)}]", flush=True)
+                p_parts = []
+                for module, stats in current["p_null"].items():
+                    if stats is None:
+                        p_parts.append(f"{module}=na")
+                        continue
+                    p_parts.append(
+                        f"{module} mean={stats['mean']:.3f}[{stats['min']:.3f},{stats['max']:.3f}] "
+                        f"开{stats['open']}/{stats['n']}"
+                    )
+                print(
+                    f"FOMAML epoch={epoch} p_null[{'; '.join(p_parts)}] "
+                    f"φ上游借用 BB={phi_upstream['Backbone']}/Roi={phi_upstream['RoiFeature']}/"
+                    f"双开={phi_upstream['both']}/全关={phi_upstream['neither']}/n={phi_upstream['episodes']}",
+                    flush=True,
+                )
+                if policy_steps:
+                    mean_delta = float(sum(float(row["delta_l1"]) for row in policy_steps) / len(policy_steps))
+                    print(
+                        f"FOMAML epoch={epoch} ψ更新 {len(policy_steps)} 次 "
+                        f"lr={policy_steps[-1]['lr']:.5f} mean_Δ={mean_delta:.4g} "
+                        f"bias={policy_steps[-1]['null_bias']}",
+                        flush=True,
+                    )
             result["history"].append(current)
             if retrieval_bank is not None:
                 from training.experience_bank import module_inner_lrs, persist_card_utilities
@@ -1639,28 +1956,62 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
             if retrieval_val:
                 from training.meta_transfer import retrieval_val_arms
 
+                fixed_cache = None
+                cache_path = meta.get("val_fixed_cache")
+                if cache_path and Path(cache_path).is_file():
+                    fixed_cache = json.loads(Path(cache_path).read_text(encoding="utf-8")).get("fixed_arms_cache")
+                elif result["meta_val_ap50"] and result["meta_val_ap50"][0].get("per_episode"):
+                    fixed_cache = {
+                        item["episode_id"]: {
+                            "null": item["null"],
+                            "trans": item["trans"],
+                            "fixed_bb": item["fixed_bb"],
+                        }
+                        for item in result["meta_val_ap50"][0]["per_episode"]
+                    }
                 val_alphas, _val_hits = module_inner_lrs(meta, inner_lr_controller)
                 val_row = retrieval_val_arms(
                     detector, val_episodes, adapter, retrieval_bank, gamma_controller, val_alphas,
                     device, meta, theta0_weights,
                     seed=int(provenance["seed"]), allow_borrow=allow_borrow,
                     writable_cache=run_dir / "feature_cache", extra_caches=[run_dir / "feature_cache"],
+                    fixed_arms_cache=fixed_cache,
+                    verify_cache_count=1 if fixed_cache is not None else 0,
                 )
                 selection_ap50 = val_row["borrow_ap50"] if allow_borrow else val_row["null_ap50"]
                 val_row = {
                     "epoch": epoch, "selection_ap50": float(selection_ap50),
-                    "null_ap50": val_row["null_ap50"], "borrow_ap50": val_row["borrow_ap50"],
+                    "null_ap50": val_row["null_ap50"],
+                    "trans_ap50": val_row.get("trans_ap50"),
+                    "fixed_bb_ap50": val_row.get("fixed_bb_ap50"),
+                    "borrow_ap50": val_row["borrow_ap50"],
                     "borrow_minus_null": val_row["borrow_minus_null"],
+                    "trans_minus_null": val_row.get("trans_minus_null"),
+                    "fixed_bb_minus_null": val_row.get("fixed_bb_minus_null"),
+                    "fixed_bb_minus_trans": val_row.get("fixed_bb_minus_trans"),
+                    "borrow_minus_trans": val_row.get("borrow_minus_trans"),
+                    "borrow_minus_fixed_bb": val_row.get("borrow_minus_fixed_bb"),
+                    "worst_trans_minus_null": val_row.get("worst_trans_minus_null"),
+                    "worst_fixed_bb_minus_null": val_row.get("worst_fixed_bb_minus_null"),
+                    "worst_fixed_bb_minus_trans": val_row.get("worst_fixed_bb_minus_trans"),
+                    "worst_borrow_minus_null": val_row.get("worst_borrow_minus_null"),
+                    "worst_borrow_minus_trans": val_row.get("worst_borrow_minus_trans"),
+                    "worst_borrow_minus_fixed_bb": val_row.get("worst_borrow_minus_fixed_bb"),
+                    "family_macro": val_row.get("family_macro"),
+                    "per_episode": val_row.get("per_episode"),
+                    "cache_checks": val_row.get("cache_checks"),
                     "injected_counts": val_row["injected_counts"],
                     "eval_seconds": val_row["eval_seconds"], "train_query_loss": epoch_loss,
                 }
                 result["meta_val_ap50"].append(val_row)
                 current["meta_val"] = val_row
                 borrow_val = "-" if val_row["borrow_ap50"] is None else f"{val_row['borrow_ap50']:.4f}"
+                trans_val = "-" if val_row.get("trans_ap50") is None else f"{val_row['trans_ap50']:.4f}"
+                fbb_val = "-" if val_row.get("fixed_bb_ap50") is None else f"{val_row['fixed_bb_ap50']:.4f}"
                 print(
                     f"Meta-Val（留出协议）epoch={epoch} K1={val_row['null_ap50']:.4f} "
-                    f"Borrow={borrow_val} 注入次数={val_row['injected_counts']} "
-                    f"eval_seconds={val_row['eval_seconds']:.1f}",
+                    f"Class+Trans={trans_val} FixBB={fbb_val} Borrow={borrow_val} "
+                    f"注入次数={val_row['injected_counts']} eval_seconds={val_row['eval_seconds']:.1f}",
                     flush=True,
                 )
                 improved = best_val is None or float(selection_ap50) > best_val + 1e-9
@@ -1711,20 +2062,24 @@ def _train(detector, adapter, episodes, provenance, run_dir, device, resume_stat
                     or float(borrow_rate) > float(gamma_controller.policy.fo_borrow_rate_max)
                 )
             ):
-                result["early_stopped"] = True
-                result["early_stop_reason"] = (
+                reason = (
                     f"borrow_rate={float(borrow_rate):.3f} "
                     f"outside [{gamma_controller.policy.fo_borrow_rate_min:.2f},"
                     f"{gamma_controller.policy.fo_borrow_rate_max:.2f}]"
                 )
-                stopped_epoch = epoch
-                print(
-                    f"FOMAML Borrow 率早停于第 {epoch} 轮：{result['early_stop_reason']}，"
-                    f"恢复第 {best_epoch} 轮权重",
-                    flush=True,
-                )
-                write_resume(epoch, len(order), False, status="finalize")
-                break
+                current["borrow_rate_warning"] = reason
+                if bool(getattr(gamma_controller.policy, "fo_borrow_rate_stop", False)):
+                    result["early_stopped"] = True
+                    result["early_stop_reason"] = reason
+                    stopped_epoch = epoch
+                    print(
+                        f"FOMAML Borrow 率早停于第 {epoch} 轮：{reason}，"
+                        f"恢复第 {best_epoch} 轮权重",
+                        flush=True,
+                    )
+                    write_resume(epoch, len(order), False, status="finalize")
+                    break
+                print(f"FOMAML 借用率警告于第 {epoch} 轮：{reason}（继续训练）", flush=True)
             if val_tracker is not None and not retrieval_val:
                 ap50, query_loss, eval_seconds = borrow_off_ap50(
                     detector, val_episodes, adapter, device, meta, int(provenance["seed"]),
@@ -1883,6 +2238,7 @@ def train_theta0_fomaml(
     prescreen_audit_every: int = 10, sketch_dim: int = SKETCH_DIM, val_ap50: bool = False, val_max_episodes: int = 0,
     resume: bool = False, experience_bank: Path | None = None, epochs: int | None = None,
     no_borrow: bool = False, freeze_theta: bool = False, init_checkpoint: Path | None = None,
+    v6_diagnose: bool = False, patience: int | None = None, val_fixed_cache: Path | None = None,
 ) -> dict:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", run_name):
         raise ValueError("run-name 只能使用字母、数字、连字符和下划线")
@@ -1953,8 +2309,14 @@ def train_theta0_fomaml(
     settings["val_max_episodes"] = int(val_max_episodes)
     settings["allow_borrow"] = not bool(no_borrow)
     settings["freeze_theta"] = bool(freeze_theta)
+    settings["v6_diagnose"] = bool(v6_diagnose)
     if freeze_theta and no_borrow:
         raise ValueError("--freeze-theta 与 --no-borrow 不能同时开启（θ 和 ψ 都不更新）")
+    if freeze_theta and init_checkpoint is None:
+        raise ValueError(
+            "--freeze-theta 必须同时给出 --init-checkpoint（例如 "
+            "fold0-fomaml-noborrow-v56-e10/query_best.pt）。只传 --theta0 会把监督暖启动当成强底座"
+        )
     init_path = Path(init_checkpoint).resolve(strict=True) if init_checkpoint is not None else None
     settings["init_checkpoint"] = "" if init_path is None else str(init_path)
     if settings["prescreen_audit_every"] < 1:
@@ -1983,6 +2345,12 @@ def train_theta0_fomaml(
         if int(epochs) < 1:
             raise ValueError("epochs 必须为正")
         settings["epochs"] = int(epochs)
+    if patience is not None:
+        if int(patience) < 0:
+            raise ValueError("patience 不能为负")
+        settings["early_stopping_patience"] = int(patience)
+    if val_fixed_cache is not None:
+        settings["val_fixed_cache"] = str(Path(val_fixed_cache).resolve(strict=True))
     if (not episodes or any(settings[key] < 1 for key in ("epochs", "inner_steps", "log_every_steps"))
             or any(not isfinite(settings[key]) or settings[key] <= 0 for key in ("inner_lr", "outer_lr"))):
         raise ValueError("FOMAML 需要非空 Episode、正轮数、步数及学习率")
@@ -2041,7 +2409,12 @@ def train_theta0_fomaml(
     del parent
     with b0_run_directory(run_dir, resume=resume):
         result = _train(detector, adapter, episodes, provenance, run_dir, device, resume_state)
-    if not pilot and result.get("complete") and bool(config["training"].get("holdout_after_train")):
+    if (
+        not pilot
+        and not v6_diagnose
+        and result.get("complete")
+        and bool(config["training"].get("holdout_after_train"))
+    ):
         from training.meta_transfer import run_holdout
 
         holdout_name = f"{run_name}-holdout"

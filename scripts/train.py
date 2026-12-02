@@ -66,9 +66,15 @@ def main() -> None:
     )
     fomaml.add_argument(
         "--init-checkpoint", type=Path, default=None,
-        help="可选，用已训练好的 FOMAML 底座权重（如 noborrow 的 query_best.pt）初始化检测器",
+        help="检测器和内循环学习率来源。--freeze-theta 时必填，例如 noborrow-v56-e10/query_best.pt；--theta0 只做协议父检查点",
     )
     fomaml.add_argument("--val-max-episodes", type=int, default=0, help="Meta-Val 最多使用多少条 Episode，0 表示全部")
+    fomaml.add_argument("--patience", type=int, default=None, help="覆盖配置里的早停 patience（例如 8 表示跑满 8 轮）")
+    fomaml.add_argument("--val-fixed-cache", type=Path, default=None, help="阶段 3 固定三臂 Meta-Val 缓存 JSON，训练每轮复用并抽样核验")
+    fomaml.add_argument(
+        "--v6-diagnose", action="store_true",
+        help="只跑一条 Meta-Train Episode，检查随机数重放、φ 梯度和求解框数，然后停",
+    )
     fomaml.add_argument(
         "--experience-bank", type=Path, required=True,
         help="五模块检索经验库目录（必须显式指定，禁止自动取最新）",
@@ -104,11 +110,15 @@ def main() -> None:
     )
     holdout.add_argument(
         "--eval-split", choices=("holdout", "meta_val"), default="holdout",
-        help="析因用的 Episode：holdout 只报告，meta_val 用于选模决策",
+        help="Episode 划分。坐标探针必须 meta_val；析因 holdout 只报告，meta_val 用于选模",
     )
     holdout.add_argument(
         "--factorial-temperature", type=float, default=None,
         help="4 卡 Softmax 温度；省略时用策略对象上的 card_temperature。v5.6 复现请传 0.5",
+    )
+    holdout.add_argument(
+        "--allow-policy-fallback", action="store_true",
+        help="旧 ψ 读不进来时退回 K1+Trans。正式验收不要加这个开关",
     )
     holdout.add_argument(
         "--max-episodes", type=int, default=0,
@@ -131,6 +141,22 @@ def main() -> None:
     holdout.add_argument(
         "--translation-ablation", action="store_true",
         help="翻译链消融：借多少、组合、适应步、分类翻译和框修正",
+    )
+    holdout.add_argument(
+        "--negative-keep", choices=("random", "hard_first"), default="random",
+        help="坐标探针负框截断。复现 P0 三个数必须用 random",
+    )
+    holdout.add_argument(
+        "--compare-negative-keep", action="store_true",
+        help="V6：A=random，B=等量替换高分 R。冻结初始 φ β=0.5，另开 run-name，不要和 P0 三个数混跑",
+    )
+    holdout.add_argument(
+        "--phi-pair-ablation", action="store_true",
+        help="Meta-Val：P0 φ 与检查点 φ 下，仅 Class / 强制 Top-1 Backbone / 强制 Top-1 Roi",
+    )
+    holdout.add_argument(
+        "--joint-pair-probe", action="store_true",
+        help="Meta-Val：Backbone×Roi 前两张卡的 9 格完整方案对比（含不借），固定 Class+Trans 与 ρ",
     )
 
     rpn = commands.add_parser("diagnose-rpn", help="诊断 RPN 各阶段覆盖")
@@ -159,8 +185,9 @@ def main() -> None:
             args.theta0, args.run_name, args.pilot, args.dry_run, args.prescreen_k, args.prescreen_audit,
             args.prescreen_audit_every, args.sketch_dim, args.val_ap50, args.val_max_episodes,
             args.resume, experience_bank=args.experience_bank, epochs=args.epochs or None,
-            no_borrow=args.no_borrow, freeze_theta=args.freeze_theta,
-            init_checkpoint=args.init_checkpoint,
+            no_borrow=args.no_borrow, freeze_theta=args.freeze_theta or bool(args.v6_diagnose),
+            init_checkpoint=args.init_checkpoint, v6_diagnose=bool(args.v6_diagnose),
+            patience=args.patience, val_fixed_cache=args.val_fixed_cache,
         )
     elif args.command == "experience-bank":
         import re
@@ -182,19 +209,46 @@ def main() -> None:
                 max_families=args.max_families or None,
                 tasks_per_family=args.tasks_per_family or None,
             )
-    elif args.command == "holdout" and args.coordinate_probe:
+    elif args.command == "holdout" and args.phi_pair_ablation:
+        from training.coordinate_probe import run_phi_pair_ablation
+
+        if args.experience_bank is None:
+            raise ValueError("φ 配对消融需要 --experience-bank")
+        if str(args.eval_split) != "meta_val":
+            raise ValueError("φ 配对消融必须加 --eval-split meta_val")
+        if bool(args.coordinate_probe):
+            raise ValueError("φ 配对消融不要和 --coordinate-probe 一起开")
+        run_phi_pair_ablation(
+            args.supervised, args.fomaml, args.experience_bank, args.run_name,
+            device=args.device, rho=float(args.probe_rho),
+        )
+    elif args.command == "holdout" and (args.coordinate_probe or args.joint_pair_probe):
         from training.coordinate_probe import run_coordinate_probe
 
         if args.experience_bank is None:
             raise ValueError("坐标探针需要 --experience-bank")
+        if str(args.eval_split) != "meta_val":
+            raise ValueError("坐标探针必须加 --eval-split meta_val，不能用默认 holdout")
+        if bool(args.joint_pair_probe) and bool(args.coordinate_probe):
+            raise ValueError("--joint-pair-probe 不要和 --coordinate-probe 一起开；只加前者即可")
+        if bool(args.joint_pair_probe) and (
+            bool(args.translation_ablation) or bool(args.support_loo) or bool(args.compare_negative_keep)
+        ):
+            raise ValueError("--joint-pair-probe 不要和翻译消融 / Support 留一 / 等量替换一起开")
         run_coordinate_probe(
             args.supervised, args.fomaml, args.experience_bank, args.run_name,
             device=args.device, max_episodes=int(args.max_episodes or 0),
             rho=float(args.probe_rho), ridge_lambda=float(args.ridge_lambda),
             support_loo=bool(args.support_loo),
             ablation=bool(args.translation_ablation),
+            joint_pair=bool(args.joint_pair_probe),
+            negative_keep=str(args.negative_keep),
+            compare_negative_keep=bool(args.compare_negative_keep),
+            eval_split=str(args.eval_split),
         )
     elif args.command == "holdout":
+        if bool(args.compare_negative_keep) or str(args.negative_keep) != "random":
+            raise ValueError("负框截断开关只用于 --coordinate-probe")
         run_holdout(
             args.supervised, args.fomaml, args.run_name, args.device, args.decode_workers,
             null_eval_threshold=args.null_eval_threshold,
@@ -204,6 +258,7 @@ def main() -> None:
             eval_split=args.eval_split,
             factorial_temperature=args.factorial_temperature,
             max_episodes=int(args.max_episodes or 0),
+            allow_policy_fallback=bool(args.allow_policy_fallback),
         )
     elif args.command == "diagnose-rpn":
         diagnose_rpn(args.checkpoint, args.samples, args.output)

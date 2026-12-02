@@ -285,17 +285,21 @@ def plan_module_borrow(
         else:
             align_rows.append(torch.zeros(ALIGN_FEATURE_DIM, dtype=torch.float32))
     candidate_align = torch.stack(align_rows)
-    from training.coordinate_translate import partner_compatibility
+    if bool(getattr(controller.policy, "neutral_bank_features", False)):
+        util_tensor = torch.zeros_like(util_tensor)
+        candidate_align[:, 4] = 0
+    else:
+        from training.coordinate_translate import partner_compatibility
 
-    partners = [
-        name for name, earlier in (prior_plans or {}).items() if earlier.get("inject")
-    ]
-    for offset, meta in enumerate(candidate_meta):
-        if offset >= int(candidate_align.shape[0]) or not bool(mask[offset]):
-            continue
-        candidate_align[offset, 4] = float(torch.tanh(torch.tensor(
-            partner_compatibility(bank, module, meta, partners)
-        )))
+        partners = [
+            name for name, earlier in (prior_plans or {}).items() if earlier.get("inject")
+        ]
+        for offset, meta in enumerate(candidate_meta):
+            if offset >= int(candidate_align.shape[0]) or not bool(mask[offset]):
+                continue
+            candidate_align[offset, 4] = float(torch.tanh(torch.tensor(
+                partner_compatibility(bank, module, meta, partners)
+            )))
     feed_align = None
     if bool(getattr(controller.policy, "fo_feed_policy", True)):
         feed_align = candidate_align
@@ -416,11 +420,194 @@ def plan_modules_in_graph_order(
             controller, allow_borrow, support_step_l2=float(step_l2.get(module, 0.0)),
             upstream_state=upstream, prior_plans=decided,             support_grad=grad,
         )
-        if module in getattr(controller.policy, "locked_modules", ()):
+        if module in getattr(controller.policy, "prior_modules", ()):
+            apply_fixed_prior_plan(
+                plan, bank, rho=float(getattr(controller.policy, "prior_rho", 0.1)),
+            )
+        elif module in getattr(controller.policy, "locked_modules", ()):
             lock_closed_plan(plan)
         decided[module] = plan
         plans.append(plan)
     return plans
+
+
+def apply_fixed_prior_plan(plan: dict, bank: dict, *, rho: float) -> None:
+    """先验模块：固定相似度最高的一张卡和强度，不进 ψ 轮换。"""
+    from training.bank_storage import unpack_named
+
+    plan["prior_fixed"] = True
+    candidates = list(plan.get("candidates") or [])
+    units = plan.get("units")
+    mask = plan.get("candidate_mask")
+    if (
+        not plan.get("valid")
+        or units is None
+        or mask is None
+        or int(mask.sum()) < 1
+        or not candidates
+    ):
+        force_close_plan(plan)
+        plan["prior_fixed"] = True
+        plan["null_decision"] = "prior_empty"
+        return
+    best = 0
+    best_sim = -1e9
+    for index, row in enumerate(candidates):
+        if index >= int(mask.numel()) or not bool(mask[index]):
+            continue
+        sim = float(row.get("sim") or 0.0)
+        if sim > best_sim:
+            best_sim = sim
+            best = index
+    mix = units[best].detach()
+    step = float(plan.get("support_step_l2") or 1.0)
+    delta = mix * (float(rho) * step)
+    named = {}
+    if float(torch.linalg.vector_norm(delta)) > 1e-8:
+        named = unpack_named(delta, bank["layouts"][plan["module"]])
+    weights = torch.zeros(int(mask.numel()), dtype=torch.float32)
+    weights[best] = 1.0
+    inject = bool(named)
+    plan["inject"] = inject
+    plan["named"] = named
+    plan["candidate_named"] = named
+    plan["z_hard"] = 1.0 if inject else 0.0
+    plan["rho"] = torch.tensor(float(rho), dtype=torch.float32)
+    plan["gamma"] = plan["rho"]
+    plan["borrow_gate"] = torch.tensor(1.0 if inject else 0.0, dtype=torch.float32)
+    plan["card_weights"] = weights
+    plan["card_weight_list"] = [float(value) for value in weights.tolist()]
+    plan["effective_card_weights"] = list(plan["card_weight_list"])
+    plan["vector"] = mix
+    plan["null_decision"] = "prior" if inject else "prior_empty"
+    plan["applied_borrow_l2"] = float(torch.linalg.vector_norm(delta)) if inject else 0.0
+    plan["locked"] = False
+    meta = list(plan.get("candidate_meta") or [])
+    if meta:
+        rebuilt = []
+        for offset, item in enumerate(meta):
+            weight = float(weights[offset]) if offset < int(weights.numel()) else 0.0
+            rebuilt.append({**item, "weight": weight})
+        rebuilt.sort(key=lambda row: (row["weight"], row["sim"]), reverse=True)
+        plan["selection"] = rebuilt
+
+
+def single_slot_named(plan: dict, bank: dict, *, slot: int, rho: float) -> dict:
+    """按候选槽位取一张卡，强度 ρ·support_step_l2，展开为 named。"""
+    candidates = list(plan.get("candidates") or [])
+    mask = plan.get("candidate_mask")
+    if slot < 0 or slot >= len(candidates):
+        return {}
+    if torch.is_tensor(mask) and (slot >= int(mask.numel()) or not bool(mask[slot])):
+        return {}
+    vector = candidates[slot].get("vector")
+    step = float(plan.get("support_step_l2") or 0.0)
+    if vector is None or step <= 1e-12:
+        return {}
+    scaled = float(rho) * step * vector.detach().float().reshape(-1)
+    if float(torch.linalg.vector_norm(scaled)) <= 1e-8:
+        return {}
+    return unpack_named(scaled, bank["layouts"][plan["module"]])
+
+
+def apply_fixed_slot_plan(plan: dict, bank: dict, *, slot: int, rho: float) -> bool:
+    """强制只开某一槽位的单卡；成功返回 True。"""
+    named = single_slot_named(plan, bank, slot=slot, rho=rho)
+    mask = plan.get("candidate_mask")
+    units = plan.get("units")
+    if not named or units is None or mask is None:
+        force_close_plan(plan)
+        plan["package_forced"] = True
+        return False
+    mix = units[slot].detach()
+    weights = torch.zeros(int(mask.numel()), dtype=torch.float32)
+    weights[slot] = 1.0
+    plan["inject"] = True
+    plan["named"] = named
+    plan["candidate_named"] = named
+    plan["z_hard"] = 1.0
+    plan["rho"] = torch.tensor(float(rho), dtype=torch.float32)
+    plan["gamma"] = plan["rho"]
+    plan["borrow_gate"] = torch.tensor(1.0, dtype=torch.float32)
+    plan["card_weights"] = weights
+    plan["card_weight_list"] = [float(value) for value in weights.tolist()]
+    plan["effective_card_weights"] = list(plan["card_weight_list"])
+    plan["vector"] = mix
+    plan["null_decision"] = "borrow"
+    plan["applied_borrow_l2"] = float(torch.linalg.vector_norm(
+        float(rho) * float(plan.get("support_step_l2") or 0.0) * mix.reshape(-1)
+    ))
+    plan["force_closed"] = False
+    plan["package_forced"] = True
+    plan["package_slot"] = int(slot)
+    meta = list(plan.get("candidate_meta") or [])
+    if meta:
+        rebuilt = []
+        for offset, item in enumerate(meta):
+            weight = float(weights[offset]) if offset < int(weights.numel()) else 0.0
+            rebuilt.append({**item, "weight": weight})
+        rebuilt.sort(key=lambda row: (row["weight"], row["sim"]), reverse=True)
+        plan["selection"] = rebuilt
+    return True
+
+
+def package_named_catalog(plans: list[dict], bank: dict, *, rho: float, slots: int = 2) -> dict[str, dict]:
+    """五套完整上游方案的 named（不含 Class 先验）。none 为空 dict。"""
+    from training.transfer_policy import package_availability, package_names_for_slots
+
+    by_module = {plan["module"]: plan for plan in plans}
+    available = package_availability(plans, slots=slots)
+    catalog = {}
+    for name in package_names_for_slots(slots):
+        if not available.get(name, False):
+            continue
+        if name == "none":
+            catalog[name] = {}
+            continue
+        module, slot = (("Backbone", int(name[2:])) if name.startswith("bb")
+                        else ("RoiFeature", int(name[3:])))
+        plan = by_module.get(module)
+        if plan is None:
+            continue
+        named = single_slot_named(plan, bank, slot=slot, rho=rho)
+        if named:
+            catalog[name] = named
+    return catalog
+
+
+def apply_package_choice(plans: list[dict], bank: dict, choice: str, *, rho: float) -> str:
+    """把规划改写成互斥单套：关闭两块上游后只开 choice 指定的那张卡。"""
+    by_module = {plan["module"]: plan for plan in plans}
+    for module in ("Backbone", "RoiFeature"):
+        plan = by_module.get(module)
+        if plan is None or plan.get("prior_fixed") or plan.get("locked"):
+            continue
+        force_close_plan(plan)
+        plan["package_forced"] = True
+        plan.pop("package_slot", None)
+    if choice == "none" or not choice:
+        return "none"
+    if choice.startswith("bb"):
+        module, slot = "Backbone", int(choice[2:])
+    elif choice.startswith("roi"):
+        module, slot = "RoiFeature", int(choice[3:])
+    else:
+        raise ValueError(f"未知五选一方案：{choice}")
+    plan = by_module.get(module)
+    if plan is None:
+        return "none"
+    if apply_fixed_slot_plan(plan, bank, slot=slot, rho=rho):
+        return choice
+    return "none"
+
+
+def prior_named_from_plans(plans: list[dict]) -> dict:
+    """只取出先验模块已经固定写入的 named。"""
+    named = {}
+    for plan in plans:
+        if plan.get("prior_fixed") and plan.get("inject"):
+            named.update(plan["named"])
+    return named
 
 
 def lock_closed_plan(plan: dict) -> None:
@@ -476,7 +663,7 @@ def apply_force_close_and_replan(
     by_module = {plan["module"]: plan for plan in plans}
     for module in close_modules:
         plan = by_module.get(module)
-        if plan is None or not plan.get("inject"):
+        if plan is None or not plan.get("inject") or plan.get("prior_fixed"):
             continue
         if not (plan.get("candidate_named") or plan.get("valid")):
             continue
@@ -499,7 +686,11 @@ def apply_force_close_and_replan(
             controller, allow_borrow, support_step_l2=float(step_l2.get(module, 0.0)),
             upstream_state=upstream, prior_plans=decided,             support_grad=grad,
         )
-        if module in getattr(controller.policy, "locked_modules", ()):
+        if module in getattr(controller.policy, "prior_modules", ()):
+            apply_fixed_prior_plan(
+                plan, bank, rho=float(getattr(controller.policy, "prior_rho", 0.1)),
+            )
+        elif module in getattr(controller.policy, "locked_modules", ()):
             lock_closed_plan(plan)
         decided[module] = plan
         for index, old in enumerate(plans):

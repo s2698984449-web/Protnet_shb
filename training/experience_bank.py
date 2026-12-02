@@ -1103,6 +1103,14 @@ def apply_counterfactual_policy(
 
     by_module = {plan["module"]: plan for plan in plans}
     policy = controller.policy
+    exact_gate_stats = {
+        module: {
+            "positive": 0, "negative": 0, "deadzone": 0, "skipped": 0,
+            "effective": 0, "pos_weight_sum": 0.0, "neg_weight_sum": 0.0, "capped": 0,
+        }
+        for module in MODULES
+    }
+    gate_pairs: list[dict] = []
     if bool(getattr(policy, "translate_ap_labels", False)):
         dead = float(policy.exact_gate_deadzone)
         module_utilities = {
@@ -1116,29 +1124,54 @@ def apply_counterfactual_policy(
         refuse_w *= scale
         accept_w *= scale
     try:
-        loss = counterfactual_policy_loss(
+        magnitude_loss = counterfactual_policy_loss(
             plans,
             module_utilities,
             null_sign_refuse_weight=refuse_w,
             null_sign_accept_weight=accept_w,
             null_sign_margin=float(policy.null_sign_margin),
         )
+        loss = magnitude_loss
     except ValueError:
+        magnitude_loss = None
         loss = None
     exact_loss = None
     if bool(getattr(policy, "exact_gate_enabled", False)) and gate_utilities:
+        dead = float(policy.exact_gate_deadzone)
         for module, value in gate_utilities.items():
             plan = by_module.get(module)
-            if plan is None or plan.get("locked"):
+            if plan is None or plan.get("locked") or plan.get("prior_fixed"):
+                exact_gate_stats[module]["skipped"] += 1
                 continue
-            w_pos, w_neg = policy.exact_gate_class_weights(module)
+            p_null_val = float(plan.get("null_probability", plan.get("p_null", 1.0)))
+            gate_pairs.append({
+                "module": str(module),
+                "open_prob": float(1.0 - p_null_val),
+                "p_null": p_null_val,
+                "utility": float(value),
+                "autonomous_open": bool(p_null_val < float(policy.null_eval_threshold)),
+            })
+            if abs(float(value)) <= dead:
+                exact_gate_stats[module]["deadzone"] += 1
+                continue
+            sample_w, capped = policy.exact_gate_sample_weight(module, float(value))
             try:
                 term, target = exact_gate_loss(
-                    plan, float(value), deadzone=float(policy.exact_gate_deadzone),
-                    pos_weight=w_pos, neg_weight=w_neg,
+                    plan, float(value), deadzone=dead,
+                    sample_weight=sample_w,
                 )
             except ValueError:
+                exact_gate_stats[module]["skipped"] += 1
                 continue
+            exact_gate_stats[module]["effective"] += 1
+            if capped:
+                exact_gate_stats[module]["capped"] += 1
+            if float(target) > 0.5:
+                exact_gate_stats[module]["positive"] += 1
+                exact_gate_stats[module]["pos_weight_sum"] += float(sample_w)
+            else:
+                exact_gate_stats[module]["negative"] += 1
+                exact_gate_stats[module]["neg_weight_sum"] += float(sample_w)
             policy.record_exact_gate_label(module, target)
             term = float(policy.exact_gate_loss_weight) * term
             exact_loss = term if exact_loss is None else exact_loss + term
@@ -1188,6 +1221,7 @@ def apply_counterfactual_policy(
             plans, module_utilities,
             corr_min_cards=int(getattr(policy, "fo_corr_min_cards", 3)),
         )
+    rho_loss_term = None
     if rho_probe and rho_probe.get("module") in by_module and not by_module[rho_probe["module"]].get("locked"):
         plan = by_module[rho_probe["module"]]
         try:
@@ -1204,9 +1238,11 @@ def apply_counterfactual_policy(
                 term = rho_probe_policy_loss(
                     plan, float(rho_probe["utility"]), float(rho_probe["rho"]),
                 )
+            rho_loss_term = term
             loss = term if loss is None else loss + term
         except ValueError:
             pass
+    card_loss_term = None
     if card_probe and card_probe.get("module") in by_module and not by_module[card_probe["module"]].get("locked"):
         plan = by_module[card_probe["module"]]
         try:
@@ -1226,6 +1262,7 @@ def apply_counterfactual_policy(
             weight = float(policy.card_pair_loss_weight)
             if weight != 1.0:
                 term = weight * term
+            card_loss_term = term
             loss = term if loss is None else loss + term
         except ValueError:
             pass
@@ -1273,7 +1310,26 @@ def apply_counterfactual_policy(
             "fo_card_loss": None,
             "fo_gate_loss": None,
             "exact_gate_loss": None,
+            "exact_gate_stats": exact_gate_stats,
+            "gate_pairs": gate_pairs,
+            "loss_grad_norms": {},
         }
+    policy_params = [p for p in controller.policy.policy.parameters() if p.requires_grad]
+    loss_grad_norms = {}
+    for term_name, term_tensor in (
+        ("exact_gate", exact_loss),
+        ("magnitude", magnitude_loss),
+        ("rho_probe", rho_loss_term),
+        ("card_probe", card_loss_term),
+    ):
+        if term_tensor is not None and bool(term_tensor.requires_grad) and policy_params:
+            grads = torch.autograd.grad(
+                term_tensor, policy_params, retain_graph=True, allow_unused=True,
+            )
+            sq = sum(float(g.detach().pow(2).sum()) for g in grads if g is not None)
+            loss_grad_norms[term_name] = float(sq ** 0.5)
+        else:
+            loss_grad_norms[term_name] = 0.0
     controller.policy.begin_policy_backward()
     controller.policy.finish_policy_backward(loss)
     return {
@@ -1295,6 +1351,9 @@ def apply_counterfactual_policy(
         "fo_card_loss": None if fo_card_loss is None else float(fo_card_loss.detach()),
         "fo_gate_loss": None if fo_gate_loss is None else float(fo_gate_loss.detach()),
         "exact_gate_loss": None if exact_loss is None else float(exact_loss.detach()),
+        "exact_gate_stats": exact_gate_stats,
+        "gate_pairs": gate_pairs,
+        "loss_grad_norms": loss_grad_norms,
     }
 
 
@@ -1513,13 +1572,18 @@ def apply_module_inner_step(detector, grads, alphas: dict[str, float], max_norm:
 def retrieval_support_adapt(
     detector, support_records, device, settings: dict, alphas: dict[str, float], borrow_named: dict,
     layouts: dict | None = None,
+    *,
+    keep_state: bool = True,
 ) -> dict:
-    """训练和留出共用的借用注入与 Support 一步。这里不读取 Query。"""
+    """训练和留出共用的借用注入与 Support 一步。这里不读取 Query。
+
+    keep_state=False 时不克隆整网参数。AP 探针只留下适应后的权重，避免 4GB 显卡上克隆触发访问冲突。
+    """
     from training.theta0 import _add_named_delta, _mean_module_grads, split_parameter_delta
 
     if borrow_named:
         _add_named_delta(detector, borrow_named)
-    borrowed_init = _parameter_snapshot(detector)
+    borrowed_init = _parameter_snapshot(detector) if keep_state else None
     losses = []
     packed = None
     grads = None
@@ -1529,8 +1593,12 @@ def retrieval_support_adapt(
         grads = apply_module_inner_step(detector, grads, alphas, float(settings["grad_clip_norm"]))
     if grads is None:
         raise AssertionError("Support 适应没有执行")
-    if layouts is not None:
+    if keep_state and layouts is not None:
         packed = {module: _pack_module_grad(detector, grads, module, layouts[module]) for module in MODULES}
+    del grads
+    detector.zero_grad(set_to_none=True)
+    if not keep_state:
+        return {"support_losses": losses}
     after = _parameter_snapshot(detector)
     return {
         "support_losses": losses,
@@ -1539,6 +1607,42 @@ def retrieval_support_adapt(
         "borrowed_init": borrowed_init,
         "after": after,
     }
+
+
+def _cached_ap_evaluation() -> dict:
+    """AP 评价配置只读一次。batch_size 固定为 1，避免 padding 改变候选。"""
+    cached = getattr(_cached_ap_evaluation, "value", None)
+    if cached is None:
+        from common.io import load_config, named_config_path
+
+        cached = dict(load_config(named_config_path("baseline.yaml"))["evaluation"])
+        cached["batch_size"] = 1
+        cached["prefetch_images"] = False
+        _cached_ap_evaluation.value = cached
+    return cached
+
+
+def apply_local_classifier_(
+    detector, prior: dict, local_records, device, settings: dict, phi, seed: int,
+    *, query_records=None, update_phi: bool = False, defer_phi_step: bool = False,
+    diagnose_margin: bool = False,
+) -> dict:
+    """先验 Class 卡加上之后，用同一批 Support+R 特征重解分类头。"""
+    from training.coordinate_translate import translate_class_head_
+    from training.theta0 import _add_named_delta
+
+    if phi is None or not local_records:
+        return {"applied": False, "reason": "missing"}
+    if prior:
+        _add_named_delta(detector, prior)
+    return translate_class_head_(
+        detector, local_records, device, float(settings["ignore_iou"]), phi,
+        torch.Generator().manual_seed(int(seed)),
+        query_records=query_records if update_phi else None,
+        update_phi=bool(update_phi),
+        defer_phi_step=bool(defer_phi_step),
+        diagnose_margin=bool(diagnose_margin),
+    )
 
 
 def counterfactual_adapt_query_loss(
@@ -1561,7 +1665,7 @@ def counterfactual_adapt_query_loss(
     """反事实臂：恢复快照 → 注入 → Support 一步 → 可选坐标转换 → Query 损失。"""
     import gc
 
-    from training.coordinate_translate import split_upstream_prior, translate_class_head_
+    from training.coordinate_translate import split_upstream_prior
     from training.theta0 import _add_named_delta, _mean_module_grads
 
     detector.load_state_dict(snapshot, strict=True)
@@ -1583,13 +1687,8 @@ def counterfactual_adapt_query_loss(
     if not ran:
         raise AssertionError("Support 适应没有执行")
     if local_records is not None:
-        if prior:
-            _add_named_delta(detector, prior)
-        if translate_phi is None:
-            raise ValueError("坐标转换需要 translate_phi")
-        translate_class_head_(
-            detector, local_records, device, float(settings["ignore_iou"]), translate_phi,
-            torch.Generator().manual_seed(int(translate_seed)),
+        apply_local_classifier_(
+            detector, prior, local_records, device, settings, translate_phi, translate_seed,
         )
     torch.set_rng_state(rng_cpu)
     if rng_cuda is not None:
@@ -1731,14 +1830,7 @@ def module_rho_and_card_probes(
     card_probe = None
     shared_eps = float(getattr(controller.policy, "_probe_noise_eps", 0.0) or 0.0)
     deadzone_rel = float(getattr(controller.policy, "rho_deadzone_rel", 0.05) or 0.0)
-    # 交替：偶数步只探 ρ，奇数步只探卡，避免同一步 5 次适配。
-    phase = int(getattr(controller.policy, "_probe_phase", 0) or 0)
-    do_rho = True
-    do_card = True
-    if bool(getattr(controller.policy, "probe_alternate", True)):
-        do_rho = (phase % 2 == 0)
-        do_card = not do_rho
-        controller.policy._probe_phase = phase + 1
+    # 每模块单独交替探 ρ / 卡，避免和 LOO 轮换绑死（Backbone 总探 ρ、Roi 总探卡）。
 
     def _adapt_and_loss(borrow: dict) -> float:
         if goodness_fn is not None:
@@ -1794,6 +1886,7 @@ def module_rho_and_card_probes(
         mix = plan.get("vector")
         if step <= 0.0 or not torch.is_tensor(mix):
             continue
+        do_rho, do_card = controller.policy.next_probe_kinds(module)
         if module in baselines:
             loss_without = float(baselines[module])
         else:
@@ -1833,6 +1926,7 @@ def module_rho_and_card_probes(
                             "eps": float(eps),
                             "delta_u": float(delta),
                             "winner": None if winner is None else float(winner),
+                            "outside_deadzone": winner is not None,
                         }
         mask = plan.get("candidate_mask")
         units = plan.get("units")
@@ -1867,6 +1961,7 @@ def module_rho_and_card_probes(
                         "utility_b": utility_b,
                         "eps": float(eps),
                         "delta_u": float(utility_a - utility_b),
+                        "outside_deadzone": abs(float(utility_a - utility_b)) > float(eps),
                     }
             else:
                 card_index = controller.policy.next_card_probe_index(mask)
@@ -1915,9 +2010,46 @@ def retrieval_fomaml_step(
         bank, signature["keys"], excluded, allowed, controller, allow_borrow, step_l2,
         support_grads=gate_grads,
     )
+    controller.policy.last_policy_step = None
+    skip_psi = (
+        bool(allow_borrow)
+        and (not bool(settings.get("v6_diagnose")))
+        and int(settings.get("epoch") or 1) <= int(getattr(controller.policy, "phi_warmup_epochs", 0) or 0)
+    )
+    package_on = bool(getattr(controller.policy, "package_select_enabled", False)) and allow_borrow and not skip_psi
+    package_choice = "none"
+    package_logp = None
+    package_names = ()
+    package_available = {}
+    if package_on:
+        from training.bank_plan import apply_package_choice
+        from training.transfer_policy import hard_package_choice, package_log_probs
+
+        package_logp, package_names, package_available = package_log_probs(
+            plans,
+            slots=int(getattr(controller.policy, "package_select_slots", 2)),
+            temperature=float(getattr(controller.policy, "card_temperature", 0.5)),
+        )
+        package_choice = hard_package_choice(package_logp, package_names, package_available)
+        package_choice = apply_package_choice(
+            plans, bank, package_choice,
+            rho=float(getattr(controller.policy, "package_select_rho", 0.1)),
+        )
+    psi_gate = {
+        plan["module"]: {
+            "p_null": float(plan.get("null_probability") or 1.0),
+            "z_hard": float(plan.get("z_hard") or 0.0),
+            "inject": bool(plan.get("inject")),
+            "valid": bool(plan.get("valid")),
+            "prior_fixed": bool(plan.get("prior_fixed")),
+            "locked": bool(plan.get("locked")),
+            "empty": plan.get("utility_reject") == "empty",
+        }
+        for plan in plans
+    }
     loo_modules: list[str] = []
     force_closed: list[str] = []
-    if allow_borrow:
+    if allow_borrow and not skip_psi and not package_on:
         loo_modules = controller.policy.next_loo_modules()
         prob = float(getattr(controller.policy, "force_close_prob", 0.0) or 0.0)
         to_close = []
@@ -1935,7 +2067,7 @@ def retrieval_fomaml_step(
     retrieval_seconds = perf_counter() - started
     gate_borrow_by_support(plans, gate_grads)
     parts_gate_refused: list[str] = []
-    if allow_borrow:
+    if allow_borrow and not package_on:
         parts_gate_refused = support_parts_gate(
             detector, plans, support_records, controller, device, settings, bank["layouts"],
         )
@@ -1953,29 +2085,23 @@ def retrieval_fomaml_step(
     local_records = list(signature["support_records"]) + list(signature.get("reference_records") or [])
     phi = getattr(controller.policy, "translate_phi", None)
     translate_seed = sum(ord(char) for char in str(episode.get("episode_id"))) % (2 ** 31)
-    from training.coordinate_translate import phi_query_loss, split_upstream_prior, translate_class_head_
-    from training.theta0 import _add_named_delta
+    from training.coordinate_translate import split_upstream_prior
 
     upstream_borrow, class_prior = split_upstream_prior(borrow) if translate_on else (borrow, {})
+    rng_cpu = torch.get_rng_state()
+    rng_cuda = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
     inner_started = perf_counter()
     adapted = retrieval_support_adapt(
         detector, support_records, device, settings, alphas, upstream_borrow, bank["layouts"],
     )
+    translate_info = None
     if translate_on:
-        if class_prior:
-            _add_named_delta(detector, class_prior)
-        if bool(getattr(controller.policy, "translate_learn_phi", False)) and phi is not None:
-            phi_loss = phi_query_loss(
-                detector, local_records, query_records, device, float(settings["ignore_iou"]), phi,
-                torch.Generator().manual_seed(translate_seed),
-            )
-            if phi_loss is not None and bool(phi_loss.requires_grad):
-                phi.optimizer.zero_grad(set_to_none=True)
-                phi_loss.backward()
-                phi.optimizer.step()
-        translate_class_head_(
-            detector, local_records, device, float(settings["ignore_iou"]), phi,
-            torch.Generator().manual_seed(translate_seed),
+        translate_info = apply_local_classifier_(
+            detector, class_prior, local_records, device, settings, phi, translate_seed,
+            query_records=query_records,
+            update_phi=bool(getattr(controller.policy, "translate_learn_phi", False)),
+            defer_phi_step=True,
+            diagnose_margin=bool(settings.get("v6_diagnose")),
         )
     inner_seconds = perf_counter() - inner_started
     support_losses = adapted["support_losses"]
@@ -1986,22 +2112,28 @@ def retrieval_fomaml_step(
     inner_change = max(float(value.abs().max()) for block in module_delta.values() for value in block.values())
     if inner_change <= 0:
         raise AssertionError("Support 适配没有更新检测器")
-    import gc
-
     outer_started = perf_counter()
     outer_parts = {"query_grad": 0.0, "null": 0.0, "loo": 0.0, "probes": 0.0, "sgd": 0.0}
-    # 多轮反事实前先回收碎片，避免读大图时 CPU MemoryError。
-    gc.collect()
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
-    rng_cpu = torch.get_rng_state()
-    rng_cuda = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
-    # 借用臂：冻结 θ 时只算前向损失不反传 30M 参数；否则取 Query 损失 + θ 外循环梯度
+    # 冻结 θ 且门控已改看 AP 时，不再为日志重跑 Query 检测损失。
+    skip_detection_loss = bool(freeze_theta and use_ap_labels)
     part_t = perf_counter()
     loss_all_parts = None
     query_grads = None
     packed_query = None
-    if freeze_theta:
+    ap_full = None
+    diagnose_replay = None
+    phi_report = None
+    if skip_detection_loss:
+        from training.evaluation import evaluate_detector
+
+        evaluation = _cached_ap_evaluation()
+        detector.eval()
+        metrics = evaluate_detector(detector, [episode], adapter, device, evaluation)
+        product = f"{episode['dataset_id']}:{episode['product_id']}"
+        ap_full = float(metrics["per_product"][product]["ap50"])
+        loss_borrow = 0.0
+        del metrics
+    elif freeze_theta:
         if want_gate_parts:
             loss_borrow, loss_all_parts = mean_query_detection_loss(
                 detector, query_records, device, settings, parts=gate_parts,
@@ -2024,7 +2156,7 @@ def retrieval_fomaml_step(
     detector.load_state_dict(snapshot, strict=True)
     # 对照臂：相同 Support/Query/RNG，无借用；FO 开启时在 Null θ' 上再取 Query 打包梯度作稠密标签。
     part_t = perf_counter()
-    if allow_borrow:
+    if allow_borrow and not skip_detection_loss:
         loss_null = counterfactual_adapt_query_loss(
             detector, snapshot, support_records, query_records, device, settings, alphas, {},
             rng_cpu=rng_cpu, rng_cuda=rng_cuda,
@@ -2033,7 +2165,7 @@ def retrieval_fomaml_step(
             translate_seed=translate_seed,
         )
     else:
-        # 不借时借用臂即对照臂，省一次适配。
+        # 不借，或冻结后已用 AP 监督：不再单独跑无借用损失臂。
         loss_null = loss_borrow
     fo_gate = None
     # 冻结 θ 时跳过 detector 级稠密 FO 反传：门控已由 exact_gate 接管，FO listwise 常与 AP 反号。
@@ -2075,13 +2207,96 @@ def retrieval_fomaml_step(
     utility = float(loss_null - loss_borrow)
     rho_probe = None
     card_probe = None
-    if allow_borrow and loo_modules and use_ap_labels:
+    package_probe = None
+    package_aps: dict[str, float] = {}
+    if package_on and use_ap_labels:
+        from training.bank_plan import package_named_catalog, prior_named_from_plans
+        from training.evaluation import evaluate_detector
+        from training.transfer_policy import package_select_loss
+
+        evaluation = _cached_ap_evaluation()
+        product = f"{episode['dataset_id']}:{episode['product_id']}"
+        class_only = prior_named_from_plans(plans) if translate_on else {}
+        catalog = package_named_catalog(
+            plans, bank,
+            rho=float(getattr(controller.policy, "package_select_rho", 0.1)),
+            slots=int(getattr(controller.policy, "package_select_slots", 2)),
+        )
+
+        def _goodness(named: dict) -> float:
+            detector.load_state_dict(snapshot, strict=True)
+            torch.set_rng_state(rng_cpu)
+            if rng_cuda is not None:
+                torch.cuda.set_rng_state(rng_cuda, device)
+            upstream, prior = split_upstream_prior(named) if translate_on else (named, {})
+            if translate_on and not prior and class_only:
+                prior = class_only
+            retrieval_support_adapt(
+                detector, support_records, device, settings, alphas, upstream,
+                keep_state=False,
+            )
+            if translate_on:
+                apply_local_classifier_(
+                    detector, prior, local_records, device, settings, phi, translate_seed,
+                )
+            detector.eval()
+            metrics = evaluate_detector(detector, [episode], adapter, device, evaluation)
+            score = float(metrics["per_product"][product]["ap50"])
+            del metrics
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            return score
+
+        part_t = perf_counter()
+        for name, upstream_named in catalog.items():
+            payload = dict(upstream_named)
+            if class_only:
+                payload.update(class_only)
+            package_aps[name] = float(_goodness(payload))
+        outer_parts["loo"] = perf_counter() - part_t
+        outer_parts["probes"] = 0.0
+        module_utilities, loo_kinds, gate_utilities = {}, {}, {}
+        if package_aps:
+            none_ap = float(package_aps.get("none", ap_full if ap_full is not None else 0.0))
+            chosen_ap = float(package_aps.get(package_choice, ap_full if ap_full is not None else none_ap))
+            utility = float(chosen_ap - none_ap)
+            if ap_full is None:
+                ap_full = chosen_ap
+        package_loss = None
+        package_stats = {"skipped": "no_log_probs"}
+        if package_logp is not None:
+            package_loss, package_stats = package_select_loss(
+                package_logp, package_names, package_available, package_aps,
+                deadzone=float(getattr(controller.policy, "package_select_deadzone", 0.005)),
+                loss_weight=float(getattr(controller.policy, "package_select_loss_weight", 1.0)),
+                weight_mode=str(getattr(controller.policy, "package_select_weight_mode", "magnitude")),
+                magnitude_cap=float(getattr(controller.policy, "package_select_magnitude_cap", 0.10)),
+                magnitude_scale=float(getattr(controller.policy, "package_select_magnitude_scale", 0.02)),
+            )
+        package_probe = {
+            "choice": package_choice,
+            "target": package_stats.get("target"),
+            "gap": package_stats.get("gap"),
+            "weight": package_stats.get("weight"),
+            "skipped": package_stats.get("skipped"),
+            "aps": {name: float(value) for name, value in package_aps.items()},
+            "available": dict(package_available),
+        }
+        if package_loss is not None:
+            controller.policy.begin_policy_backward()
+            controller.policy.finish_policy_backward(package_loss)
+            package_probe["loss"] = float(package_loss.detach())
+        else:
+            package_probe["loss"] = None
+        diagnose_replay = None
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+    elif allow_borrow and loo_modules and use_ap_labels:
         from training.coordinate_translate import goodness_module_utilities
         from training.evaluation import evaluate_detector
-        from common.io import load_config, named_config_path
 
-        evaluation = dict(load_config(named_config_path("baseline.yaml"))["evaluation"])
-        evaluation["batch_size"] = 1
+        evaluation = _cached_ap_evaluation()
+        product = f"{episode['dataset_id']}:{episode['product_id']}"
 
         def _goodness(named: dict) -> float:
             detector.load_state_dict(snapshot, strict=True)
@@ -2090,21 +2305,24 @@ def retrieval_fomaml_step(
                 torch.cuda.set_rng_state(rng_cuda, device)
             upstream, prior = split_upstream_prior(named)
             retrieval_support_adapt(
-                detector, support_records, device, settings, alphas, upstream, bank["layouts"],
+                detector, support_records, device, settings, alphas, upstream,
+                keep_state=False,
             )
-            if prior:
-                _add_named_delta(detector, prior)
-            translate_class_head_(
-                detector, local_records, device, float(settings["ignore_iou"]), phi,
-                torch.Generator().manual_seed(translate_seed),
+            apply_local_classifier_(
+                detector, prior, local_records, device, settings, phi, translate_seed,
             )
             detector.eval()
             metrics = evaluate_detector(detector, [episode], adapter, device, evaluation)
-            product = f"{episode['dataset_id']}:{episode['product_id']}"
-            return float(metrics["per_product"][product]["ap50"])
+            score = float(metrics["per_product"][product]["ap50"])
+            del metrics
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            return score
 
         part_t = perf_counter()
-        module_utilities, loo_kinds, loo_baselines = goodness_module_utilities(plans, loo_modules, _goodness)
+        module_utilities, loo_kinds, loo_baselines = goodness_module_utilities(
+            plans, loo_modules, _goodness, full_value=ap_full,
+        )
         gate_utilities = dict(module_utilities)
         outer_parts["loo"] = perf_counter() - part_t
         part_t = perf_counter()
@@ -2117,6 +2335,73 @@ def retrieval_fomaml_step(
         rho_probe = probes.get("rho_probe")
         card_probe = probes.get("card_probe")
         del loo_baselines, probes
+        if skip_detection_loss and module_utilities:
+            utility = float(sum(module_utilities.values()))
+        if settings.get("v6_diagnose") and ap_full is not None:
+            replay = _goodness(dict(borrow))
+            swapped_a = _goodness({})
+            swapped_b = _goodness(dict(borrow))
+            seed_aps = []
+            for offset in range(3):
+                detector.load_state_dict(snapshot, strict=True)
+                torch.manual_seed(int(translate_seed) + 7919 * (offset + 1))
+                if device.type == "cuda":
+                    torch.cuda.manual_seed_all(int(translate_seed) + 7919 * (offset + 1))
+                seeded_upstream, seeded_prior = split_upstream_prior(dict(borrow))
+                retrieval_support_adapt(
+                    detector, support_records, device, settings, alphas, seeded_upstream,
+                    keep_state=False,
+                )
+                apply_local_classifier_(
+                    detector, seeded_prior, local_records, device, settings, phi,
+                    int(translate_seed) + offset,
+                )
+                detector.eval()
+                seeded_metrics = evaluate_detector(detector, [episode], adapter, device, evaluation)
+                seed_aps.append(float(seeded_metrics["per_product"][product]["ap50"]))
+                del seeded_metrics
+            torch.set_rng_state(rng_cpu)
+            if rng_cuda is not None:
+                torch.cuda.set_rng_state(rng_cuda, device)
+            seed_mean = float(sum(seed_aps) / len(seed_aps))
+            seed_std = 0.0
+            if len(seed_aps) > 1:
+                seed_std = float(
+                    (sum((value - seed_mean) ** 2 for value in seed_aps) / (len(seed_aps) - 1)) ** 0.5
+                )
+            class_switch = []
+            class_plan = next((plan for plan in plans if plan["module"] == "Class"), None)
+            if class_plan is not None:
+                from training.bank_storage import unpack_named
+
+                prior_rho = float(getattr(controller.policy, "prior_rho", 0.1))
+                class_step = float(class_plan.get("support_step_l2") or 1.0)
+                for candidate in (class_plan.get("candidates") or [])[:2]:
+                    vector = candidate["vector"] * (prior_rho * class_step)
+                    named = unpack_named(vector, bank["layouts"]["Class"])
+                    class_switch.append({
+                        "sim": float(candidate.get("sim") or 0.0),
+                        "ap50": float(_goodness(named)),
+                    })
+            diagnose_replay = {
+                "ap_full": float(ap_full),
+                "replay_full": float(replay),
+                "replay_abs": abs(float(replay) - float(ap_full)),
+                "order_a_then_full": float(swapped_b),
+                "order_abs": abs(float(swapped_b) - float(replay)),
+                "null_arm_ap50": float(swapped_a),
+                "seed_aps": seed_aps,
+                "seed_ap_std": seed_std,
+                "seed_delta_vs_null": [float(value) - float(swapped_a) for value in seed_aps],
+                "class_switch": class_switch,
+                "class_ap_delta": (
+                    None if len(class_switch) < 2 else float(class_switch[0]["ap50"]) - float(class_switch[1]["ap50"])
+                ),
+            }
+        else:
+            diagnose_replay = None
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
     elif allow_borrow and loo_modules:
         part_t = perf_counter()
         module_utilities, loo_kinds, loo_baselines, gate_utilities = module_leave_one_out_utilities(
@@ -2139,6 +2424,10 @@ def retrieval_fomaml_step(
         del loo_baselines, probes
     else:
         module_utilities, loo_kinds, gate_utilities = {}, {}, {}
+    if translate_info and translate_info.get("phi_pending") and phi is not None:
+        from training.coordinate_translate import commit_phi_
+
+        phi_report = commit_phi_(phi)
     detector.load_state_dict(snapshot, strict=True)
     restored, owner = _state_difference(detector, snapshot)
     if restored != 0.0:
@@ -2186,14 +2475,16 @@ def retrieval_fomaml_step(
         retrieval_support_adapt(
             detector, support_records, device, settings, alphas,
             {k: v for plan in plans if plan.get("inject") for k, v in plan["named"].items()},
-            bank["layouts"],
+            keep_state=False,
         )
         borrow_ap = evaluate_detector(detector, [episode], adapter, device, eval_cfg)
         detector.load_state_dict(snapshot, strict=True)
         torch.set_rng_state(rng_cpu)
         if rng_cuda is not None:
             torch.cuda.set_rng_state(rng_cuda, device)
-        retrieval_support_adapt(detector, support_records, device, settings, alphas, {}, bank["layouts"])
+        retrieval_support_adapt(
+            detector, support_records, device, settings, alphas, {}, keep_state=False,
+        )
         null_ap = evaluate_detector(detector, [episode], adapter, device, eval_cfg)
         detector.load_state_dict(snapshot, strict=True)
         ap_targets = {
@@ -2212,7 +2503,30 @@ def retrieval_fomaml_step(
             plans, module_utilities,
             corr_min_cards=int(getattr(controller.policy, "fo_corr_min_cards", 3)),
         )
-    if allow_borrow and (
+    if package_on:
+        proxy = {
+            "loss": 0.0 if package_probe is None or package_probe.get("loss") is None else float(package_probe["loss"]),
+            "module_utilities": {},
+            "dots": {module: 0.0 for module in MODULES},
+            "gain_grads": {module: 0.0 for module in MODULES},
+            "ap_loss": None,
+            "ap_prediction": None,
+            "sign_agreement": None,
+            "rho_probe": None,
+            "card_probe": None,
+            "package_probe": package_probe,
+            "fo_gate": fo_gate,
+            "fo_card_loss": None,
+            "fo_gate_loss": None,
+            "exact_gate_loss": None,
+            "exact_gate_stats": {
+                module: {"positive": 0, "negative": 0, "deadzone": 0, "skipped": 0}
+                for module in MODULES
+            },
+            "gate_pairs": [],
+            "loss_grad_norms": {},
+        }
+    elif allow_borrow and (
         module_utilities or rho_probe or card_probe or ap_targets is not None
         or (fo_gate is not None and bool(getattr(controller.policy, "fo_supervise", False)))
     ):
@@ -2221,7 +2535,7 @@ def retrieval_fomaml_step(
             rho_probe=rho_probe, card_probe=card_probe, task_utility=utility,
             fo_gate=fo_gate, gate_utilities=gate_utilities,
         )
-        if module_utilities:
+        if module_utilities and not bool(getattr(controller.policy, "neutral_bank_features", False)):
             update_module_contributions(bank, module_utilities, plans)
         if bool(getattr(controller.policy, "card_utility_credit", True)):
             credit_card_utilities(bank, plans, gate_utilities, card_probe)
@@ -2240,6 +2554,10 @@ def retrieval_fomaml_step(
             "fo_card_loss": None,
             "fo_gate_loss": None,
             "exact_gate_loss": None,
+            "exact_gate_stats": {
+                module: {"positive": 0, "negative": 0, "deadzone": 0, "skipped": 0}
+                for module in MODULES
+            },
         }
     alpha_report = None
     if inner_lr_controller is not None and not freeze_theta and packed_query is not None:
@@ -2254,33 +2572,38 @@ def retrieval_fomaml_step(
         for value in plan["named"].values():
             total += float(torch.sum(value.detach().float() ** 2))
         borrow_l2[plan["module"]] = total ** 0.5
+    from training.transfer_policy import autonomous_module_choice
+
     for plan in plans:
         module = plan["module"]
-        if not allow_borrow:
-            choices[module] = "NoBorrow"
-        elif plan.get("utility_reject") == "empty":
-            choices[module] = "Empty"
-        elif plan["inject"]:
-            choices[module] = "Borrow"
-        else:
-            choices[module] = "Null"
+        choices[module] = autonomous_module_choice(psi_gate.get(module) or {}, allow_borrow=bool(allow_borrow))
         weights[module] = float(plan["rho"].detach()) * float(plan.get("z_hard") or 0.0)
     del before, adapted, query_grads, packed_query
     return {
         "support_losses": support_losses,
         "query_detection_loss": loss_borrow,
+        "query_ap50": ap_full,
+        "translate": translate_info,
+        "phi_update": phi_report,
+        "diagnose_replay": diagnose_replay,
         "query_loss_borrow": loss_borrow,
         "query_loss_null": loss_null,
         "counterfactual_utility": utility,
         "module_utilities": module_utilities,
         "gate_utilities": gate_utilities,
         "exact_gate_loss": proxy.get("exact_gate_loss"),
+        "exact_gate_stats": proxy.get("exact_gate_stats"),
+        "gate_pairs": proxy.get("gate_pairs") or [],
+        "loss_grad_norms": proxy.get("loss_grad_norms") or {},
+        "phi_warmup": bool(skip_psi),
         "loo_modules": list(loo_modules),
         "loo_kinds": loo_kinds,
         "force_closed": list(force_closed),
         "parts_gate_refused": list(parts_gate_refused),
         "rho_probe": rho_probe,
         "card_probe": card_probe,
+        "package_probe": package_probe,
+        "package_choice": package_choice if package_on else None,
         "sign_agreement": proxy.get("sign_agreement"),
         "fo_gate": proxy.get("fo_gate") if proxy.get("fo_gate") is not None else fo_gate,
         "fo_card_loss": proxy.get("fo_card_loss"),
@@ -2295,6 +2618,14 @@ def retrieval_fomaml_step(
         "outer_parts": {key: float(value) for key, value in outer_parts.items()},
         "retrieval_seconds": retrieval_seconds,
         "module_choices": choices,
+        "psi_gate": psi_gate,
+        "null_probability": {module: float(row["p_null"]) for module, row in psi_gate.items()},
+        "policy_step": (
+            None if getattr(controller.policy, "last_policy_step", None) is None else {
+                **controller.policy.last_policy_step,
+                "p_null": {module: float(row["p_null"]) for module, row in psi_gate.items()},
+            }
+        ),
         "reuse_weights": weights,
         "allow_borrow": bool(allow_borrow),
         "injected": {plan["module"]: bool(plan["inject"]) for plan in plans},

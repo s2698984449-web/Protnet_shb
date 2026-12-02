@@ -181,9 +181,6 @@ def aggregate_align_features(align: torch.Tensor, mask: torch.Tensor) -> torch.T
     return torch.cat([valid.mean(dim=0), valid.max(dim=0).values], dim=0)
 
 
-    return torch.cat([mean, peak], dim=0)
-
-
 class ConditionalTransferMLP(nn.Module):
     """低维归一化标量直通 + 压缩上下文；输出选卡 logits、独立 Null logit、标量 ρ。
 
@@ -191,7 +188,13 @@ class ConditionalTransferMLP(nn.Module):
     让 12 维每卡核心标量（sim/norm/diff/util/align）和 17 维门控摘要不再被高维噪声淹没。
     """
 
-    def __init__(self, key_dim: int = 64, hidden: int = 128, max_candidates: int = 4):
+    def __init__(
+        self,
+        key_dim: int = 64,
+        hidden: int = 128,
+        max_candidates: int = 4,
+        null_p_init: float = 0.5,
+    ):
         super().__init__()
         self.key_dim = int(key_dim)
         self.max_candidates = int(max_candidates)
@@ -238,6 +241,8 @@ class ConditionalTransferMLP(nn.Module):
         )
         # v5.7：每模块独立 null 输出，避免共享 bias 被某一模块负样本拖进全拒。
         self.null_head = nn.Linear(hidden, len(MODULES))
+        p_null = min(max(float(null_p_init), 1e-4), 1.0 - 1e-4)
+        nn.init.constant_(self.null_head.bias, math.log(p_null / (1.0 - p_null)))
         self.rho_fuse = nn.Sequential(
             nn.Linear(hidden + self.summary_dim, hidden),
             nn.LayerNorm(hidden),
@@ -486,10 +491,18 @@ class TransferPolicyController:
         overlap = set(self.prior_modules) & set(self.locked_modules)
         if overlap:
             raise ValueError(f"模块不能同时锁住又当先验：{sorted(overlap)}")
+        self.prior_rho = float(config.get("prior_rho", 0.1))
+        if self.prior_rho <= 0.0:
+            raise ValueError("prior_rho 必须 > 0")
         block = config.get("translate") or {}
         self.translate_enabled = bool(block.get("enabled", False))
         self.translate_ap_labels = bool(self.translate_enabled and block.get("ap_labels", False))
         self.translate_learn_phi = bool(self.translate_enabled and block.get("learn_phi", False))
+        self.phi_warmup_epochs = max(0, int(block.get("phi_warmup_epochs", 0)))
+        self.neutral_bank_features = bool(config.get("neutral_bank_features", False))
+        self.null_p_init = float(config.get("null_p_init", 0.5))
+        if not 0.0 < self.null_p_init < 1.0:
+            raise ValueError("null_p_init 必须在 (0, 1)")
         self.borrow_rate_warmup_epochs = max(0, int((config.get("first_order") or {}).get("borrow_rate_warmup_epochs", 0)))
         from training.coordinate_translate import TranslatePhi
 
@@ -522,6 +535,7 @@ class TransferPolicyController:
         self.fo_null_sign_scale = float(fo.get("null_sign_scale", 0.0))
         self.fo_borrow_rate_min = float(fo.get("borrow_rate_min", 0.20))
         self.fo_borrow_rate_max = float(fo.get("borrow_rate_max", 0.95))
+        self.fo_borrow_rate_stop = bool(fo.get("borrow_rate_stop", False))
         if self.fo_card_loss_weight < 0.0 or self.fo_gate_loss_weight < 0.0:
             raise ValueError("first_order.*_loss_weight 必须 ≥ 0")
         if self.fo_listwise_tau <= 0.0:
@@ -557,11 +571,40 @@ class TransferPolicyController:
         unknown_gate = self.fo_gate_loss_modules - set(MODULES)
         if unknown_gate:
             raise ValueError(f"first_order.gate_loss_modules 含未知模块：{sorted(unknown_gate)}")
+        package = config.get("package_select") or {}
+        self.package_select_enabled = bool(package.get("enabled", False))
+        self.package_select_rho = float(package.get("rho", 0.1))
+        self.package_select_slots = max(1, int(package.get("slots", 2)))
+        self.package_select_deadzone = float(package.get("deadzone", 0.005))
+        self.package_select_loss_weight = float(package.get("loss_weight", 1.0))
+        self.package_select_weight_mode = str(package.get("weight_mode", "magnitude"))
+        if self.package_select_weight_mode not in {"magnitude", "uniform"}:
+            raise ValueError(
+                f"package_select.weight_mode 须为 magnitude 或 uniform，收到 {self.package_select_weight_mode}"
+            )
+        self.package_select_magnitude_cap = float(package.get("magnitude_cap", 0.10))
+        self.package_select_magnitude_scale = float(package.get("magnitude_scale", 0.02))
+        if self.package_select_rho <= 0.0:
+            raise ValueError("package_select.rho 必须 > 0")
+        if self.package_select_deadzone < 0.0 or self.package_select_loss_weight < 0.0:
+            raise ValueError("package_select.deadzone/loss_weight 必须 ≥ 0")
+        if self.package_select_magnitude_cap <= 0.0 or self.package_select_magnitude_scale <= 0.0:
+            raise ValueError("package_select.magnitude_cap/magnitude_scale 必须 > 0")
+        if self.package_select_slots > self.max_candidates:
+            raise ValueError("package_select.slots 不能超过 max_top_k")
         exact = config.get("exact_gate") or {}
-        # 精确 LOO/Add-One 效用直接监督 null_logit；跨步按模块正负频次再平衡。
-        self.exact_gate_enabled = bool(exact.get("enabled", True))
+        # 精确 LOO/Add-One 效用直接监督 null_logit；支持 magnitude（对称截顶幅度加权）或 class_balance。
+        # 五选一开启时强制关掉，避免与整套 AP 标签抢梯度。
+        self.exact_gate_enabled = bool(exact.get("enabled", True)) and not self.package_select_enabled
         self.exact_gate_loss_weight = float(exact.get("loss_weight", 1.0))
         self.exact_gate_deadzone = float(exact.get("deadzone", 1e-4))
+        self.exact_gate_weight_mode = str(exact.get("weight_mode", "class_balance"))
+        if self.exact_gate_weight_mode not in {"class_balance", "magnitude"}:
+            raise ValueError(f"exact_gate.weight_mode 须为 class_balance 或 magnitude，收到 {self.exact_gate_weight_mode}")
+        self.exact_gate_magnitude_cap = float(exact.get("magnitude_cap", 0.10))
+        self.exact_gate_magnitude_scale = float(exact.get("magnitude_scale", 0.02))
+        if self.exact_gate_magnitude_cap <= 0.0 or self.exact_gate_magnitude_scale <= 0.0:
+            raise ValueError("exact_gate.magnitude_cap/magnitude_scale 必须 > 0")
         self.exact_gate_negative_multiplier = float(exact.get("negative_multiplier", 1.0))
         if self.exact_gate_negative_multiplier < 1.0:
             raise ValueError("exact_gate.negative_multiplier 必须 ≥ 1")
@@ -577,7 +620,9 @@ class TransferPolicyController:
         self._card_probe_cursor = 0
         self._card_pair_cursor = 0
         self._probe_noise_eps = 0.0
-        self._probe_phase = 0
+        self._probe_phase_by_module = {module: 0 for module in MODULES}
+        self._policy_step_count = 0
+        self.last_policy_step = None
         ap_cfg = config.get("ap_utility") or {}
         # AP Head 默认隔离：不进主决策损失；every_n=0 关闭训练步。
         self.ap_utility_enabled = bool(ap_cfg.get("enabled", False))
@@ -586,6 +631,7 @@ class TransferPolicyController:
             key_dim=self.key_dim,
             hidden=int(config.get("policy_hidden", 128)),
             max_candidates=self.max_candidates,
+            null_p_init=self.null_p_init,
         )
         self.ap_head = ApUtilityHead(module_count=len(MODULES), hidden=int(ap_cfg.get("hidden", 64)))
         self.optimizer = torch.optim.Adam(
@@ -600,21 +646,43 @@ class TransferPolicyController:
 
     def finish_policy_backward(self, loss: torch.Tensor) -> None:
         """按 policy_grad_accum_steps 缩放后反传；满窗口再 step。"""
+        self.last_policy_step = None
         scale = float(max(1, int(self.policy_grad_accum_steps)))
         (loss / scale).backward()
         self._policy_accum_count = int(self._policy_accum_count) + 1
         if int(self._policy_accum_count) >= int(self.policy_grad_accum_steps):
-            self.optimizer.step()
-            self.optimizer.zero_grad(set_to_none=True)
-            self._policy_accum_count = 0
+            self._commit_policy_step()
 
-    def flush_policy_grads(self) -> None:
-        """epoch 结束时若还有未满的累积窗口，强制 step。"""
+    def flush_policy_grads(self) -> dict | None:
+        """epoch 结束时若还有未满的累积窗口，强制 step。空窗口不改 last_policy_step。"""
         if int(self._policy_accum_count) <= 0:
-            return
+            return None
+        return self._commit_policy_step()
+
+    def _commit_policy_step(self) -> dict:
+        """真正 optimizer.step() 时记下学习率和参数变化。"""
+        before = {name: parameter.detach().clone() for name, parameter in self.policy.named_parameters()}
+        lr = float(self.optimizer.param_groups[0]["lr"])
         self.optimizer.step()
         self.optimizer.zero_grad(set_to_none=True)
         self._policy_accum_count = 0
+        self._policy_step_count = int(self._policy_step_count) + 1
+        delta = 0.0
+        bias_delta = 0.0
+        for name, parameter in self.policy.named_parameters():
+            change = float((parameter.detach() - before[name]).abs().sum())
+            delta += change
+            if name == "null_head.bias":
+                bias_delta = change
+        report = {
+            "step": int(self._policy_step_count),
+            "lr": lr,
+            "delta_l1": delta,
+            "null_bias_delta": bias_delta,
+            "null_bias": [float(value) for value in self.policy.null_head.bias.detach().reshape(-1).tolist()],
+        }
+        self.last_policy_step = report
+        return report
 
     def fo_supervises(self, module: str) -> bool:
         """是否对该模块施加稠密一阶辅助损失。"""
@@ -636,6 +704,16 @@ class TransferPolicyController:
         w_neg = min(cap, max(1.0 / cap, total / (2.0 * neg_s) * float(self.exact_gate_negative_multiplier)))
         return w_pos, w_neg
 
+    def exact_gate_sample_weight(self, module: str, utility: float) -> tuple[float, bool]:
+        """返回精确门控样本权重与是否触顶。magnitude 模式正负同权：min(|U|, cap) / scale。"""
+        if self.exact_gate_weight_mode == "magnitude":
+            abs_u = abs(float(utility))
+            cap = float(self.exact_gate_magnitude_cap)
+            scale = float(self.exact_gate_magnitude_scale)
+            return float(min(abs_u, cap) / scale), bool(abs_u >= cap - 1e-12)
+        w_pos, w_neg = self.exact_gate_class_weights(module)
+        return (float(w_pos) if float(utility) > 0.0 else float(w_neg)), False
+
     def record_exact_gate_label(self, module: str, target: float) -> None:
         counts = self._exact_gate_counts.setdefault(module, [0, 0])
         if float(target) > 0.5:
@@ -644,10 +722,11 @@ class TransferPolicyController:
             counts[1] += 1
 
     def next_loo_modules(self) -> list[str]:
-        """轮换抽出本步要做 Leave-One-Out 的模块。锁住的模块不参与。"""
+        """轮换抽出本步要做 Leave-One-Out 的模块。锁住的和固定先验模块不参与。"""
         if not self.loo_enabled:
             return []
-        pool = [module for module in MODULES if module not in self.locked_modules]
+        skipped = set(self.locked_modules) | set(self.prior_modules)
+        pool = [module for module in MODULES if module not in skipped]
         if not pool:
             return []
         count = min(self.loo_modules_per_step, len(pool))
@@ -656,6 +735,15 @@ class TransferPolicyController:
             chosen.append(pool[self._loo_cursor % len(pool)])
             self._loo_cursor += 1
         return chosen
+
+    def next_probe_kinds(self, module: str) -> tuple[bool, bool]:
+        """该模块本步探 ρ 还是探卡。每模块单独交替，避免和 LOO 轮换绑死。"""
+        if not self.probe_alternate:
+            return True, True
+        phase = int(self._probe_phase_by_module.get(module, 0) or 0)
+        self._probe_phase_by_module[module] = phase + 1
+        do_rho = (phase % 2 == 0)
+        return do_rho, not do_rho
 
     def rho_max_for(self, module: str | None = None) -> float:
         if module is None:
@@ -749,8 +837,11 @@ class TransferPolicyController:
             "rho_pair_cursor": int(self._rho_pair_cursor),
             "card_probe_cursor": int(self._card_probe_cursor),
             "card_pair_cursor": int(self._card_pair_cursor),
+            "probe_phase_by_module": {module: int(value) for module, value in self._probe_phase_by_module.items()},
+            "policy_step_count": int(self._policy_step_count),
             "exact_gate_counts": {module: list(value) for module, value in self._exact_gate_counts.items()},
             "translate_phi": self.translate_phi.state_dict(),
+            "translate_phi_config": self.translate_phi.fixed_config(),
             "kind": POLICY_KIND,
         }
 
@@ -775,6 +866,8 @@ class TransferPolicyController:
             self.ap_head.load_state_dict(payload["ap_head"])
         if payload.get("translate_phi") is not None:
             self.translate_phi.load_state_dict(payload["translate_phi"])
+        if payload.get("translate_phi_config") is not None:
+            self.translate_phi.load_fixed_config(payload["translate_phi_config"])
         if kind in {None, POLICY_KIND}:
             opt_state = payload.get("policy_optimizer_state") or payload.get("optimizer")
             if opt_state is not None:
@@ -796,6 +889,12 @@ class TransferPolicyController:
             self._card_probe_cursor = int(payload["card_probe_cursor"])
         if "card_pair_cursor" in payload:
             self._card_pair_cursor = int(payload["card_pair_cursor"])
+        if isinstance(payload.get("probe_phase_by_module"), dict):
+            for module, value in payload["probe_phase_by_module"].items():
+                if module in self._probe_phase_by_module:
+                    self._probe_phase_by_module[module] = int(value)
+        if "policy_step_count" in payload:
+            self._policy_step_count = int(payload["policy_step_count"])
         for module, value in (payload.get("exact_gate_counts") or {}).items():
             if module in self._exact_gate_counts and len(value) == 2:
                 self._exact_gate_counts[module] = [int(value[0]), int(value[1])]
@@ -1159,6 +1258,7 @@ def exact_gate_loss(
     deadzone: float,
     pos_weight: float = 1.0,
     neg_weight: float = 1.0,
+    sample_weight: float | None = None,
 ) -> tuple[torch.Tensor, float]:
     """精确模块效用的符号直接监督 Borrow/Null：U>dz→借，U<−dz→拒；死区内跳过。"""
     null_logit = plan.get("null_logit")
@@ -1168,28 +1268,279 @@ def exact_gate_loss(
     if abs(value) <= float(deadzone):
         raise ValueError("精确门控落在死区")
     target = 1.0 if value > 0.0 else 0.0
-    weight = float(pos_weight) if target > 0.5 else float(neg_weight)
+    if sample_weight is not None:
+        weight = float(sample_weight)
+    else:
+        weight = float(pos_weight) if target > 0.5 else float(neg_weight)
     loss = weight * F.binary_cross_entropy_with_logits(-null_logit, null_logit.new_tensor(target))
     return loss, target
 
 
-def epoch_borrow_rate(episodes: list[dict], *, skip_modules: tuple[str, ...] = ()) -> float | None:
-    """模块决策 Borrow/(Borrow+Null)；Empty 与锁住的模块不计。"""
+PACKAGE_NAMES = ("none", "bb0", "bb1", "roi0", "roi1")
+PACKAGE_MODULE = {
+    "none": None,
+    "bb0": ("Backbone", 0),
+    "bb1": ("Backbone", 1),
+    "roi0": ("RoiFeature", 0),
+    "roi1": ("RoiFeature", 1),
+}
+
+
+def package_names_for_slots(slots: int = 2) -> tuple[str, ...]:
+    """按可用槽位数截断的五选一名字；slots=2 → 全五套。"""
+    count = max(1, int(slots))
+    names = ["none"]
+    for index in range(count):
+        names.append(f"bb{index}")
+    for index in range(count):
+        names.append(f"roi{index}")
+    return tuple(names)
+
+
+def _module_card_available(plan: dict | None, slot: int) -> bool:
+    if plan is None or not plan.get("valid"):
+        return False
+    mask = plan.get("candidate_mask")
+    candidates = list(plan.get("candidates") or [])
+    if slot < 0 or slot >= len(candidates):
+        return False
+    if torch.is_tensor(mask):
+        if slot >= int(mask.numel()) or not bool(mask[slot]):
+            return False
+    return True
+
+
+def package_availability(plans: list[dict], *, slots: int = 2) -> dict[str, bool]:
+    """每套方案是否有卡可借；none 始终可用。"""
+    by_module = {plan["module"]: plan for plan in plans}
+    bb = by_module.get("Backbone")
+    roi = by_module.get("RoiFeature")
+    available = {"none": True}
+    for index in range(max(1, int(slots))):
+        available[f"bb{index}"] = _module_card_available(bb, index)
+        available[f"roi{index}"] = _module_card_available(roi, index)
+    return available
+
+
+def package_log_probs(
+    plans: list[dict],
+    *,
+    slots: int = 2,
+    temperature: float = 0.5,
+) -> tuple[torch.Tensor, tuple[str, ...], dict[str, bool]]:
+    """用现有 null_logit / card_logits 组成互斥五选一的 log 概率。
+
+    none：两模块都拒借；bb_i：只开 Backbone 第 i 张；roi_j：只开 Roi 第 j 张。
+    """
+    by_module = {plan["module"]: plan for plan in plans}
+    bb = by_module.get("Backbone")
+    roi = by_module.get("RoiFeature")
+    if bb is None or roi is None:
+        raise ValueError("五选一需要 Backbone 与 RoiFeature 规划")
+    null_bb = bb.get("null_logit")
+    null_roi = roi.get("null_logit")
+    logits_bb = bb.get("card_logits")
+    logits_roi = roi.get("card_logits")
+    if not all(torch.is_tensor(value) for value in (null_bb, null_roi, logits_bb, logits_roi)):
+        raise ValueError("五选一需要可微的 null_logit 与 card_logits")
+    names = package_names_for_slots(slots)
+    available = package_availability(plans, slots=slots)
+    temp = max(float(temperature), 1e-3)
+    mask_bb = bb.get("candidate_mask")
+    mask_roi = roi.get("candidate_mask")
+    if not torch.is_tensor(mask_bb) or not torch.is_tensor(mask_roi):
+        raise ValueError("五选一需要 candidate_mask")
+    card_bb = torch.where(mask_bb.bool(), logits_bb / temp, logits_bb.new_full(logits_bb.shape, -1e6))
+    card_roi = torch.where(mask_roi.bool(), logits_roi / temp, logits_roi.new_full(logits_roi.shape, -1e6))
+    log_card_bb = F.log_softmax(card_bb, dim=0)
+    log_card_roi = F.log_softmax(card_roi, dim=0)
+    log_null_bb = -F.softplus(-null_bb)
+    log_borrow_bb = -F.softplus(null_bb)
+    log_null_roi = -F.softplus(-null_roi)
+    log_borrow_roi = -F.softplus(null_roi)
+    scores = []
+    for name in names:
+        if name == "none":
+            score = log_null_bb + log_null_roi
+        elif name.startswith("bb"):
+            slot = int(name[2:])
+            score = log_borrow_bb + log_card_bb[slot] + log_null_roi
+        else:
+            slot = int(name[3:])
+            score = log_null_bb + log_borrow_roi + log_card_roi[slot]
+        if not available.get(name, False):
+            score = score + score.new_tensor(-1e6)
+        scores.append(score)
+    stacked = torch.stack(scores)
+    return F.log_softmax(stacked, dim=0), names, available
+
+
+def package_select_loss(
+    log_probs: torch.Tensor,
+    names: tuple[str, ...],
+    available: dict[str, bool],
+    package_aps: dict[str, float],
+    *,
+    deadzone: float,
+    loss_weight: float = 1.0,
+    weight_mode: str = "magnitude",
+    magnitude_cap: float = 0.10,
+    magnitude_scale: float = 0.02,
+) -> tuple[torch.Tensor | None, dict]:
+    """整套 Query AP 监督五选一：最优相对次优越过死区才反传。"""
+    usable = [
+        (index, name, float(package_aps[name]))
+        for index, name in enumerate(names)
+        if available.get(name) and name in package_aps
+    ]
+    if len(usable) < 2:
+        return None, {"skipped": "need_two_packages", "target": None, "gap": None, "weight": 0.0}
+    ranked = sorted(usable, key=lambda row: row[2], reverse=True)
+    best_index, best_name, best_ap = ranked[0]
+    second_ap = ranked[1][2]
+    gap = float(best_ap - second_ap)
+    if gap <= float(deadzone):
+        return None, {
+            "skipped": "deadzone",
+            "target": best_name,
+            "gap": gap,
+            "weight": 0.0,
+            "best_ap": best_ap,
+            "second_ap": second_ap,
+        }
+    if weight_mode == "uniform":
+        weight = 1.0
+    else:
+        weight = min(gap, float(magnitude_cap)) / float(magnitude_scale)
+    target = log_probs.new_tensor(int(best_index), dtype=torch.long)
+    loss = float(loss_weight) * float(weight) * F.nll_loss(log_probs.unsqueeze(0), target.unsqueeze(0))
+    return loss, {
+        "skipped": None,
+        "target": best_name,
+        "gap": gap,
+        "weight": float(weight),
+        "best_ap": best_ap,
+        "second_ap": second_ap,
+        "choice_index": int(best_index),
+    }
+
+
+def hard_package_choice(
+    log_probs: torch.Tensor,
+    names: tuple[str, ...],
+    available: dict[str, bool],
+) -> str:
+    """推理：在可用方案里取 log 概率最大的一套。"""
+    best_name = "none"
+    best_score = None
+    for index, name in enumerate(names):
+        if not available.get(name, False):
+            continue
+        score = float(log_probs[index].detach())
+        if best_score is None or score > best_score:
+            best_score = score
+            best_name = name
+    return best_name
+
+
+_AUTONOMOUS_CHOICES = frozenset({"Borrow", "Null"})
+_EXCLUDED_CHOICES = frozenset({
+    "Empty", "Prior", "PriorEmpty", "Locked", "ForceClosed", "NoBorrow",
+})
+
+
+def autonomous_module_choice(snap: dict, *, allow_borrow: bool = True) -> str:
+    """force_close 前的自主决策。强关后仍按这份快照计 Borrow/Null。"""
+    if not allow_borrow:
+        return "NoBorrow"
+    if snap.get("prior_fixed"):
+        return "Prior" if snap.get("inject") else "PriorEmpty"
+    if snap.get("locked"):
+        return "Locked"
+    if snap.get("empty"):
+        return "Empty"
+    if snap.get("inject"):
+        return "Borrow"
+    return "Null"
+
+
+def epoch_borrow_report(
+    episodes: list[dict],
+    *,
+    skip_modules: tuple[str, ...] = (),
+    autonomous_modules: tuple[str, ...] | None = None,
+) -> dict:
+    """只统计自主决策。分模块 Borrow/(Borrow+Null)，另报 Empty。
+
+    固定先验、锁定、强制试关/试开、无卡 Empty 都不进借用率。
+    """
     skipped = set(skip_modules)
-    borrow = 0
-    null = 0
+    wanted = None if autonomous_modules is None else set(autonomous_modules)
+    by_module: dict[str, dict[str, int]] = {}
     for row in episodes:
         for module, choice in (row.get("module_choices") or {}).items():
             if module in skipped:
                 continue
+            if wanted is not None and module not in wanted:
+                continue
+            bucket = by_module.setdefault(
+                module, {"borrow": 0, "null": 0, "empty": 0, "other": 0},
+            )
             if choice == "Borrow":
-                borrow += 1
+                bucket["borrow"] += 1
             elif choice == "Null":
-                null += 1
-    total = borrow + null
-    if total <= 0:
-        return None
-    return float(borrow) / float(total)
+                bucket["null"] += 1
+            elif choice == "Empty":
+                bucket["empty"] += 1
+            else:
+                bucket["other"] += 1
+    modules = {}
+    borrow = 0
+    null = 0
+    empty = 0
+    for module, bucket in by_module.items():
+        labeled = int(bucket["borrow"]) + int(bucket["null"])
+        modules[module] = {
+            **bucket,
+            "rate": None if labeled <= 0 else float(bucket["borrow"]) / float(labeled),
+        }
+        borrow += int(bucket["borrow"])
+        null += int(bucket["null"])
+        empty += int(bucket["empty"])
+    labeled = borrow + null
+    return {
+        "rate": None if labeled <= 0 else float(borrow) / float(labeled),
+        "borrow": borrow,
+        "null": null,
+        "empty": empty,
+        "modules": modules,
+    }
+
+
+def epoch_borrow_rate(episodes: list[dict], *, skip_modules: tuple[str, ...] = ()) -> float | None:
+    """自主决策 Borrow/(Borrow+Null)；Empty / 锁定 / 先验 / 强制开关不计。"""
+    return epoch_borrow_report(episodes, skip_modules=skip_modules)["rate"]
+
+
+def summarize_probe_cells(episodes: list[dict]) -> dict:
+    """模块 × {卡片对, ρ 对} 的探针次数和死区外标签数。"""
+    cells = {}
+    for module in MODULES:
+        for kind in ("rho_pair", "card_pair"):
+            cells[f"{module}:{kind}"] = {"probes": 0, "labeled": 0}
+    for row in episodes:
+        for kind, key in (("rho_pair", "rho_probe"), ("card_pair", "card_probe")):
+            probe = row.get(key) or {}
+            module = probe.get("module")
+            if not module or not probe.get("pairwise"):
+                continue
+            slot = cells.get(f"{module}:{kind}")
+            if slot is None:
+                continue
+            slot["probes"] += 1
+            if probe.get("outside_deadzone"):
+                slot["labeled"] += 1
+    return cells
 
 
 def first_order_gate_report(

@@ -8,9 +8,10 @@ import torch
 from torch import nn
 
 from training.coordinate_probe import (
-    ablation_arm_specs, cap_background, fit_class_margin_, pair_flipped,
-    summarize_coordinate_probe, summarize_support_loo, summarize_translation_ablation,
-    support_loo_gap,
+    JOINT_TRANS_NAME, ablation_arm_specs, cap_background, fit_class_margin_,
+    joint_pair_arm_specs, pair_flipped, summarize_coordinate_probe, summarize_joint_pair,
+    summarize_negative_keep, summarize_phi_pair, summarize_support_loo,
+    summarize_translation_ablation, support_loo_gap,
 )
 
 
@@ -124,6 +125,133 @@ class CoordinateProbeTest(unittest.TestCase):
         self.assertAlmostEqual(summary["arms"]["trans"]["mean_delta"], 0.035)
         self.assertEqual(summary["arms"]["bb_r10"]["worst_episode"], "a")
         self.assertAlmostEqual(summary["arms"]["bb_r10"]["worst"], -0.10)
+
+
+    def test_keep_compare_summary_uses_the_same_k1(self):
+        episodes = {
+            "a": {
+                "episode_id": "a",
+                "family_id": "mvtec:bottle",
+                "arms": {
+                    "k1": {"ap50": 0.20},
+                    "trans": {
+                        "ap50": 0.22, "reference_topk_kept": 2, "reference_topk": 8,
+                        "reference_r_kept": 5,
+                    },
+                    "trans_equal": {
+                        "ap50": 0.25, "reference_topk_kept": 5, "reference_topk": 8,
+                        "reference_r_kept": 5,
+                    },
+                },
+            },
+            "b": {
+                "episode_id": "b",
+                "family_id": "mvtec:cable",
+                "arms": {
+                    "k1": {"ap50": 0.20},
+                    "trans": {
+                        "ap50": 0.21, "reference_topk_kept": 1, "reference_topk": 8,
+                        "reference_r_kept": 4,
+                    },
+                    "trans_equal": {
+                        "ap50": 0.20, "reference_topk_kept": 4, "reference_topk": 8,
+                        "reference_r_kept": 4,
+                    },
+                },
+            },
+        }
+        summary = summarize_negative_keep(episodes)
+        self.assertEqual(summary["pairs"], 2)
+        self.assertAlmostEqual(summary["family_macro"], 0.01)
+        self.assertAlmostEqual(summary["family_mean"]["mvtec:bottle"], 0.03)
+        self.assertAlmostEqual(summary["family_mean"]["mvtec:cable"], -0.01)
+        self.assertEqual(summary["worst_family"], "mvtec:cable")
+        self.assertEqual(summary["random_topk_kept_mean"], 1.5)
+        self.assertEqual(summary["equal_topk_kept_mean"], 4.5)
+        probe = summarize_coordinate_probe(episodes)
+        self.assertAlmostEqual(probe["negative_keep"]["family_macro"], 0.01)
+
+    def test_phi_pair_summary_uses_the_same_phi_baseline(self):
+        episodes = {
+            "a": {
+                "episode_id": "a",
+                "family_id": "mvtec:leather",
+                "arms": {
+                    "p0_class": {"ap50": 0.20}, "p0_bb": {"ap50": 0.25}, "p0_roi": {"ap50": 0.18},
+                    "e2_class": {"ap50": 0.21}, "e2_bb": {"ap50": 0.22}, "e2_roi": {"ap50": 0.21},
+                },
+            },
+            "b": {
+                "episode_id": "b",
+                "family_id": "mvtec:wood",
+                "arms": {
+                    "p0_class": {"ap50": 0.20}, "p0_bb": {"ap50": 0.22}, "p0_roi": {"ap50": 0.24},
+                    "e2_class": {"ap50": 0.20}, "e2_bb": {"ap50": 0.19}, "e2_roi": {"ap50": 0.23},
+                },
+            },
+        }
+        summary = summarize_phi_pair(episodes)
+        self.assertAlmostEqual(summary["p0"]["p0_bb"]["family_macro_delta"], 0.035)
+        self.assertAlmostEqual(summary["e2"]["e2_roi"]["family_macro_delta"], 0.015)
+        self.assertEqual(summary["p0"]["p0_roi"]["worst_episode"], "a")
+
+    def test_joint_pair_specs_cover_nine_complete_arms(self):
+        names = [spec["name"] for spec in joint_pair_arm_specs(0.1)]
+        self.assertEqual(names[0], "k1")
+        self.assertEqual(JOINT_TRANS_NAME, "joint_bbn_roin")
+        self.assertIn("joint_bb0_roi1", names)
+        self.assertIn("joint_bb1_roi0", names)
+        self.assertEqual(len([name for name in names if name.startswith("joint_")]), 9)
+        bb1_roi3 = next(spec for spec in joint_pair_arm_specs() if spec["name"] == "joint_bb1_roi0")
+        self.assertEqual(bb1_roi3["borrow"], (("Backbone", 1, 0.1), ("RoiFeature", 0, 0.1)))
+
+    def test_joint_pair_summary_detects_rank_flip_and_oracle_gap(self):
+        def arms(**values):
+            payload = {"k1": {"ap50": 0.20}}
+            for name, ap50 in values.items():
+                payload[name] = {"ap50": ap50}
+            return payload
+
+        episodes = {
+            "flip": {
+                "episode_id": "flip",
+                "family_id": "mvtec:leather",
+                "product": "mvtec:leather",
+                "arms": arms(
+                    joint_bbn_roin=0.22,
+                    joint_bb0_roin=0.23,
+                    joint_bb1_roin=0.24,
+                    joint_bbn_roi0=0.21,
+                    joint_bbn_roi1=0.21,
+                    joint_bb0_roi0=0.30,
+                    joint_bb0_roi1=0.18,
+                    joint_bb1_roi0=0.19,
+                    joint_bb1_roi1=0.35,
+                ),
+            },
+            "flat": {
+                "episode_id": "flat",
+                "family_id": "mvtec:wood",
+                "product": "mvtec:wood",
+                "arms": arms(
+                    joint_bbn_roin=0.22,
+                    joint_bb0_roin=0.25,
+                    joint_bb1_roin=0.24,
+                    joint_bbn_roi0=0.23,
+                    joint_bbn_roi1=0.23,
+                    joint_bb0_roi0=0.26,
+                    joint_bb0_roi1=0.26,
+                    joint_bb1_roi0=0.25,
+                    joint_bb1_roi1=0.25,
+                ),
+            },
+        }
+        summary = summarize_joint_pair(episodes, worth_min=0.01)
+        self.assertEqual(summary["rank_flip"]["comparable_episodes"], 1)
+        self.assertEqual(summary["rank_flip"]["flip_rate"], 1.0)
+        self.assertTrue(summary["oracle"]["joint_worth_training"])
+        self.assertGreaterEqual(summary["oracle"]["joint_minus_single"], 0.01)
+        self.assertEqual(summary["oracle"]["choice_counts"]["joint_bb1_roi1"], 1)
 
 
 if __name__ == "__main__":

@@ -1921,7 +1921,7 @@ def retrieval_holdout_query_plan(episode: dict) -> dict:
     }
 
 
-def load_retrieval_holdout_state(checkpoint: Path):
+def load_retrieval_holdout_state(checkpoint: Path, *, allow_policy_fallback: bool = False):
     """加载最佳轮次的 θ、经验库、γ 和 α，并保持后两者冻结。"""
     from training.experience_bank import (
         InnerLRController, assert_compatible_inner_lr, load_experience_bank,
@@ -1940,7 +1940,7 @@ def load_retrieval_holdout_state(checkpoint: Path):
         gamma.load_state_dict(payload.get("policy_state") or payload["gamma_state"])
     except ValueError as exc:
         text = str(exc)
-        if "决策" not in text:
+        if "决策" not in text or not allow_policy_fallback:
             raise
         gamma = GammaController()
         policy_ready = False
@@ -2063,6 +2063,98 @@ def _product_macro_ap50(rows: list[dict]) -> float:
     return float(sum(sum(values) / len(values) for values in by_product.values()) / len(by_product))
 
 
+def _family_macro_ap50(rows: list[dict]) -> float:
+    by_family: dict[str, list[float]] = {}
+    for row in rows:
+        by_family.setdefault(str(row["family_id"]), []).append(float(row["ap50"]))
+    if not by_family:
+        raise ValueError("没有可汇总的 family AP50")
+    return float(sum(sum(values) / len(values) for values in by_family.values()) / len(by_family))
+
+
+def _worst_episode_delta(left_rows: list[dict], right_rows: list[dict]) -> dict | None:
+    if not left_rows or len(left_rows) != len(right_rows):
+        return None
+    worst_val = None
+    worst_id = None
+    for left, right in zip(left_rows, right_rows):
+        diff = float(left["ap50"]) - float(right["ap50"])
+        if worst_val is None or diff < worst_val:
+            worst_val = diff
+            worst_id = str(left.get("episode_id") or "")
+    return {"delta": float(worst_val), "episode_id": worst_id}
+
+
+def _family_pair_stats(
+    left_rows: list[dict],
+    right_rows: list[dict],
+    *,
+    seed: int = 2026,
+    n_boot: int = 2000,
+) -> dict | None:
+    """以 family_id 为重采样单位的 5 族宏平均配对差、LOO 范围与探索性 95% bootstrap 区间。"""
+    import random
+
+    if not left_rows or len(left_rows) != len(right_rows):
+        return None
+    by_family: dict[str, list[float]] = {}
+    for left, right in zip(left_rows, right_rows):
+        fam = str(left["family_id"])
+        by_family.setdefault(fam, []).append(float(left["ap50"]) - float(right["ap50"]))
+    fams = sorted(by_family.keys())
+    fam_means = {fam: float(sum(vals) / len(vals)) for fam, vals in by_family.items()}
+    macro = float(sum(fam_means.values()) / len(fams))
+    loo_vals = []
+    if len(fams) > 1:
+        for drop in fams:
+            rem = [fam_means[f] for f in fams if f != drop]
+            loo_vals.append(float(sum(rem) / len(rem)))
+    rng = random.Random(int(seed))
+    boot_means = []
+    k = len(fams)
+    for _ in range(int(n_boot)):
+        sampled = [fam_means[fams[rng.randrange(k)]] for _ in range(k)]
+        boot_means.append(sum(sampled) / float(k))
+    boot_means.sort()
+    lo = boot_means[int(0.025 * len(boot_means))]
+    hi = boot_means[min(len(boot_means) - 1, int(0.975 * len(boot_means)))]
+    return {
+        "family_macro_delta": macro,
+        "family_deltas": fam_means,
+        "loo_family_range": [min(loo_vals), max(loo_vals)] if loo_vals else [macro, macro],
+        "bootstrap_ci95_exploratory": [float(lo), float(hi)],
+        "bootstrap_seed": int(seed),
+        "bootstrap_n": int(n_boot),
+        "family_count": k,
+    }
+
+
+def _fixed_top1_backbone_named(plans: list[dict], bank: dict, *, rho: float = 0.1) -> tuple[dict, str | None]:
+    """从 Backbone 候选卡中强制取相似度最高的一张卡，按 rho * support_step_l2 展开为 named delta。"""
+    from training.bank_storage import unpack_named
+
+    for plan in plans:
+        if plan.get("module") != "Backbone":
+            continue
+        candidates = list(plan.get("candidates") or [])
+        if not candidates:
+            return {}, None
+        top = max(candidates, key=lambda item: float(item.get("sim", item.get("similarity", -1e9))))
+        vector = top.get("vector")
+        step = float(plan.get("support_step_l2") or plan.get("alpha_grad_l2") or plan.get("step") or 0.0)
+        if vector is None or step <= 1e-12:
+            return {}, None
+        gain = float(rho) * step
+        scaled = gain * vector.detach().float().reshape(-1)
+        if float(torch.linalg.vector_norm(scaled)) <= 1e-8:
+            return {}, None
+        named = unpack_named(scaled, bank["layouts"]["Backbone"])
+        sim_v = float(top.get("sim", top.get("similarity", 0.0)))
+        card_id = f"Backbone:c{top.get('cluster_id')}:g{top.get('groups')}:sim={sim_v:.4f}"
+        return named, card_id
+    return {}, None
+
+
 def _prepare_retrieval_borrow(
     detector,
     snapshot: dict,
@@ -2096,13 +2188,33 @@ def _prepare_retrieval_borrow(
         null_eval_threshold=threshold, support_grads=support_grads,
     )
     gate_borrow_by_support(plans, support_grads)
-    refused = support_parts_gate(detector, plans, support, gamma, device, settings, bank["layouts"])
+    package_choice = None
+    if bool(getattr(gamma.policy, "package_select_enabled", False)):
+        from training.bank_plan import apply_package_choice
+        from training.transfer_policy import hard_package_choice, package_log_probs
+
+        log_probs, names, available = package_log_probs(
+            plans,
+            slots=int(getattr(gamma.policy, "package_select_slots", 2)),
+            temperature=float(getattr(gamma.policy, "card_temperature", 0.5)),
+        )
+        package_choice = hard_package_choice(log_probs, names, available)
+        package_choice = apply_package_choice(
+            plans, bank, package_choice,
+            rho=float(getattr(gamma.policy, "package_select_rho", 0.1)),
+        )
+        refused = []
+    else:
+        refused = support_parts_gate(detector, plans, support, gamma, device, settings, bank["layouts"])
     detector.load_state_dict(snapshot, strict=True)
     detector.eval()
     borrow = {}
     for plan in plans:
         if plan["inject"]:
             borrow.update(plan["named"])
+    if package_choice is not None:
+        for plan in plans:
+            plan["package_choice"] = package_choice
     return plans, borrow, refused, support_grads
 
 
@@ -2121,12 +2233,18 @@ def retrieval_val_arms(
     allow_borrow: bool,
     writable_cache=None,
     extra_caches=None,
+    fixed_arms_cache: dict | None = None,
+    verify_cache_count: int = 1,
+    fixed_bb_rho: float = 0.1,
 ) -> dict:
-    """Meta-Val 上按留出协议跑 K=1 Null 与检索 Borrow 两臂（硬门控、Support 否决、同种子）。
+    """Meta-Val 上按留出协议跑四臂：K1、Class+Trans、固定 BB+Class+Trans 与 ψ+Class+Trans。
 
     只读 Support 做决策；θ、ψ、α、RNG 与阈值评估后全部恢复。
+    当提供 fixed_arms_cache 时，复用固定三臂逐条结果，并抽样重放核对缓存身份。
     """
-    from training.experience_bank import retrieval_support_adapt, task_signature
+    from training.bank_plan import prior_named_from_plans
+    from training.coordinate_translate import split_upstream_prior
+    from training.experience_bank import apply_local_classifier_, retrieval_support_adapt, task_signature
     from training.theta0 import _capture_rng_state, _restore_rng_state
 
     if not episodes:
@@ -2140,7 +2258,10 @@ def retrieval_val_arms(
     rng = _capture_rng_state()
     threshold_before = float(gamma.policy.null_eval_threshold)
     started = perf_counter()
-    null_rows, borrow_rows, injected_counts = [], [], {}
+    translate_on = bool(getattr(gamma.policy, "translate_enabled", False))
+    null_rows, trans_rows, fixed_bb_rows, borrow_rows, injected_counts = [], [], [], [], {}
+    per_episode = []
+    cache_checks = []
 
     def _seed(index: int) -> None:
         torch.manual_seed(int(seed) + int(index))
@@ -2151,37 +2272,119 @@ def retrieval_val_arms(
         detector.load_state_dict(snapshot, strict=True)
         detector.eval()
 
+    def _tag(row: dict, ep: dict) -> dict:
+        tagged = dict(row)
+        tagged["episode_id"] = str(ep["episode_id"])
+        tagged["family_id"] = str(ep["family_id"])
+        return tagged
+
     try:
         for index, episode in enumerate(episodes, start=1):
+            ep_id = str(episode["episode_id"])
             _seed(index)
             signature = task_signature(
                 adapter, episode, bank, detector, device, settings, theta0_state,
                 writable_cache, False, extra_caches,
             )
             support = signature["support_records"]
-            _seed(index)
-            detector.train()
-            retrieval_support_adapt(detector, support, device, settings, alpha_values, {})
-            detector.eval()
-            null_score = _score_adapted_episode(detector, episode, adapter, device, evaluation)
-            null_rows.append(null_score)
-            _restore()
-            if not allow_borrow:
-                continue
+            reference_rows = adapter.build_episode_records(episode, roles=("reference",))
+            local_rows = list(support) + list(reference_rows)
             keys = {name: signature["keys"][name] for name in ("Appearance", "Morphology", "Difference")}
-            plans, borrow, _refused, support_grads = _prepare_retrieval_borrow(
-                detector, snapshot, episode, keys, support, bank, gamma, alpha_values,
-                threshold_before, device, settings,
+            plans, borrow, _refused, support_grads = [], {}, [], None
+            if allow_borrow or translate_on:
+                plans, borrow, _refused, support_grads = _prepare_retrieval_borrow(
+                    detector, snapshot, episode, keys, support, bank, gamma, alpha_values,
+                    threshold_before, device, settings,
+                )
+            class_prior = prior_named_from_plans(plans) if translate_on else {}
+            fixed_bb_named, fixed_bb_card = (
+                _fixed_top1_backbone_named(plans, bank, rho=float(fixed_bb_rho))
+                if translate_on else ({}, None)
             )
-            for plan in plans:
-                if plan["inject"]:
-                    injected_counts[plan["module"]] = injected_counts.get(plan["module"], 0) + 1
-            _seed(index)
-            detector.train()
-            retrieval_support_adapt(detector, support, device, settings, alpha_values, borrow)
-            detector.eval()
-            borrow_rows.append(_score_adapted_episode(detector, episode, adapter, device, evaluation))
-            _restore()
+            cached = (fixed_arms_cache or {}).get(ep_id)
+            need_verify = bool(cached is not None and index <= int(verify_cache_count))
+            if cached is not None and not need_verify:
+                null_score = _tag(cached["null"], episode)
+                trans_score = _tag(cached["trans"], episode) if (translate_on and cached.get("trans") is not None) else None
+                fixed_bb_score = _tag(cached["fixed_bb"], episode) if (translate_on and cached.get("fixed_bb") is not None) else None
+            else:
+                _seed(index)
+                detector.train()
+                retrieval_support_adapt(detector, support, device, settings, alpha_values, {})
+                detector.eval()
+                null_score = _tag(_score_adapted_episode(detector, episode, adapter, device, evaluation), episode)
+                _restore()
+                trans_score = None
+                fixed_bb_score = None
+                if translate_on:
+                    _seed(index)
+                    detector.train()
+                    retrieval_support_adapt(detector, support, device, settings, alpha_values, {})
+                    apply_local_classifier_(
+                        detector, class_prior, local_rows, device, settings, gamma.policy.translate_phi,
+                        int(seed) + int(index),
+                    )
+                    detector.eval()
+                    trans_score = _tag(_score_adapted_episode(detector, episode, adapter, device, evaluation), episode)
+                    _restore()
+                    _seed(index)
+                    detector.train()
+                    retrieval_support_adapt(detector, support, device, settings, alpha_values, fixed_bb_named)
+                    apply_local_classifier_(
+                        detector, class_prior, local_rows, device, settings, gamma.policy.translate_phi,
+                        int(seed) + int(index),
+                    )
+                    detector.eval()
+                    fixed_bb_score = _tag(_score_adapted_episode(detector, episode, adapter, device, evaluation), episode)
+                    _restore()
+                if need_verify and cached is not None:
+                    diffs = {
+                        "null": abs(float(null_score["ap50"]) - float(cached["null"]["ap50"])),
+                        "trans": abs(float(trans_score["ap50"]) - float(cached["trans"]["ap50"])) if trans_score and cached.get("trans") else 0.0,
+                        "fixed_bb": abs(float(fixed_bb_score["ap50"]) - float(cached["fixed_bb"]["ap50"])) if fixed_bb_score and cached.get("fixed_bb") else 0.0,
+                    }
+                    max_diff = max(diffs.values())
+                    cache_checks.append({"episode_id": ep_id, "max_diff": max_diff, "diffs": diffs})
+                    if max_diff > 1e-5:
+                        raise RuntimeError(f"Meta-Val 固定三臂缓存校验不一致：{ep_id} diffs={diffs}")
+            null_rows.append(null_score)
+            if trans_score is not None:
+                trans_rows.append(trans_score)
+            if fixed_bb_score is not None:
+                fixed_bb_rows.append(fixed_bb_score)
+            borrow_score = None
+            if allow_borrow:
+                for plan in plans:
+                    if plan["inject"] and not plan.get("prior_fixed"):
+                        injected_counts[plan["module"]] = injected_counts.get(plan["module"], 0) + 1
+                _seed(index)
+                detector.train()
+                applied, prior = borrow, {}
+                if translate_on:
+                    applied, prior = split_upstream_prior(borrow)
+                retrieval_support_adapt(detector, support, device, settings, alpha_values, applied)
+                if translate_on:
+                    apply_local_classifier_(
+                        detector, prior, local_rows, device, settings, gamma.policy.translate_phi,
+                        int(seed) + int(index),
+                    )
+                detector.eval()
+                borrow_score = _tag(_score_adapted_episode(detector, episode, adapter, device, evaluation), episode)
+                borrow_rows.append(borrow_score)
+                _restore()
+            per_episode.append({
+                "episode_id": ep_id,
+                "family_id": str(episode["family_id"]),
+                "product": str(null_score["product"]),
+                "null": null_score,
+                "trans": trans_score,
+                "fixed_bb": fixed_bb_score,
+                "borrow": borrow_score,
+                "fixed_bb_card": fixed_bb_card,
+                "injected_modules": [
+                    plan["module"] for plan in plans if plan.get("inject") and not plan.get("prior_fixed")
+                ],
+            })
             del plans, borrow, support_grads
     finally:
         detector.load_state_dict(snapshot, strict=True)
@@ -2191,11 +2394,47 @@ def retrieval_val_arms(
         gamma.policy.null_eval_threshold = threshold_before
         _restore_rng_state(rng)
     null_ap50 = _product_macro_ap50(null_rows)
+    trans_ap50 = _product_macro_ap50(trans_rows) if trans_rows else None
+    fixed_bb_ap50 = _product_macro_ap50(fixed_bb_rows) if fixed_bb_rows else None
     borrow_ap50 = _product_macro_ap50(borrow_rows) if borrow_rows else None
+    family_macro = {
+        "null_ap50": _family_macro_ap50(null_rows),
+        "trans_ap50": _family_macro_ap50(trans_rows) if trans_rows else None,
+        "fixed_bb_ap50": _family_macro_ap50(fixed_bb_rows) if fixed_bb_rows else None,
+        "borrow_ap50": _family_macro_ap50(borrow_rows) if borrow_rows else None,
+        "trans_minus_null": _family_pair_stats(trans_rows, null_rows) if trans_rows else None,
+        "fixed_bb_minus_null": _family_pair_stats(fixed_bb_rows, null_rows) if fixed_bb_rows else None,
+        "fixed_bb_minus_trans": _family_pair_stats(fixed_bb_rows, trans_rows) if (fixed_bb_rows and trans_rows) else None,
+        "borrow_minus_null": _family_pair_stats(borrow_rows, null_rows) if borrow_rows else None,
+        "borrow_minus_trans": _family_pair_stats(borrow_rows, trans_rows) if (borrow_rows and trans_rows) else None,
+        "borrow_minus_fixed_bb": _family_pair_stats(borrow_rows, fixed_bb_rows) if (borrow_rows and fixed_bb_rows) else None,
+    }
     return {
         "null_ap50": null_ap50,
+        "trans_ap50": trans_ap50,
+        "fixed_bb_ap50": fixed_bb_ap50,
         "borrow_ap50": borrow_ap50,
         "borrow_minus_null": None if borrow_ap50 is None else float(borrow_ap50 - null_ap50),
+        "trans_minus_null": None if trans_ap50 is None else float(trans_ap50 - null_ap50),
+        "fixed_bb_minus_null": None if fixed_bb_ap50 is None else float(fixed_bb_ap50 - null_ap50),
+        "fixed_bb_minus_trans": (
+            None if fixed_bb_ap50 is None or trans_ap50 is None else float(fixed_bb_ap50 - trans_ap50)
+        ),
+        "borrow_minus_trans": (
+            None if borrow_ap50 is None or trans_ap50 is None else float(borrow_ap50 - trans_ap50)
+        ),
+        "borrow_minus_fixed_bb": (
+            None if borrow_ap50 is None or fixed_bb_ap50 is None else float(borrow_ap50 - fixed_bb_ap50)
+        ),
+        "worst_trans_minus_null": _worst_episode_delta(trans_rows, null_rows) if trans_rows else None,
+        "worst_fixed_bb_minus_null": _worst_episode_delta(fixed_bb_rows, null_rows) if fixed_bb_rows else None,
+        "worst_fixed_bb_minus_trans": _worst_episode_delta(fixed_bb_rows, trans_rows) if (fixed_bb_rows and trans_rows) else None,
+        "worst_borrow_minus_null": _worst_episode_delta(borrow_rows, null_rows) if borrow_rows else None,
+        "worst_borrow_minus_trans": _worst_episode_delta(borrow_rows, trans_rows) if (borrow_rows and trans_rows) else None,
+        "worst_borrow_minus_fixed_bb": _worst_episode_delta(borrow_rows, fixed_bb_rows) if (borrow_rows and fixed_bb_rows) else None,
+        "family_macro": family_macro,
+        "per_episode": per_episode,
+        "cache_checks": cache_checks,
         "episodes": len(null_rows),
         "injected_counts": injected_counts,
         "eval_seconds": perf_counter() - started,
@@ -2213,6 +2452,7 @@ def run_retrieval_holdout(
     eval_split: str = "holdout",
     factorial_temperature: float | None = None,
     max_episodes: int = 0,
+    allow_policy_fallback: bool = False,
 ) -> dict:
     """检索式 FOMAML 的留出：同一 Support 上比较无借用与检索借用，再报 Query AP50/AP75。
 
@@ -2251,7 +2491,7 @@ def run_retrieval_holdout(
     provenance_src = last_payload["provenance"]
     settings = dict(provenance_src["fomaml_settings"])
     settings["ignore_iou"] = float(load_config(named_config_path("baseline.yaml"))["evaluation"]["ignore_iou"])
-    retrieval = load_retrieval_holdout_state(checkpoint)
+    retrieval = load_retrieval_holdout_state(checkpoint, allow_policy_fallback=allow_policy_fallback)
     warmup, warmup_hash = _completed_theta0(supervised)
     adapter, episodes, audit, fold, baseline, artifacts, bank_name = _fold0_holdout_episodes()
     evaluation = dict(baseline["evaluation"])
@@ -2322,8 +2562,6 @@ def run_retrieval_holdout(
             raise ValueError(f"eval_split 只能是 holdout 或 meta_val，收到 {eval_split}")
         if factorial and module_ablation:
             raise ValueError("析因诊断与模块消融不能同时开")
-        if eval_split == "meta_val" and not factorial:
-            raise ValueError("Meta-Val 整集只用于 --factorial 析因诊断")
         if eval_split == "meta_val":
             from training.theta0 import load_meta_val_episodes
 
@@ -2416,8 +2654,8 @@ def run_retrieval_holdout(
         }
 
         def _adapt_score(episode_index: int, episode_row: dict, support_rows, named: dict, *, local_rows=None) -> dict:
-            from training.coordinate_translate import split_upstream_prior, translate_class_head_
-            from training.theta0 import _add_named_delta
+            from training.coordinate_translate import split_upstream_prior
+            from training.experience_bank import apply_local_classifier_
 
             _seed_episode(episode_index)
             detector.train()
@@ -2427,11 +2665,9 @@ def run_retrieval_holdout(
                 applied, prior = split_upstream_prior(named)
             retrieval_support_adapt(detector, support_rows, device, settings, values, applied)
             if translate_on and local_rows is not None:
-                if prior:
-                    _add_named_delta(detector, prior)
-                translate_class_head_(
-                    detector, local_rows, device, float(settings["ignore_iou"]), gamma.policy.translate_phi,
-                    torch.Generator().manual_seed(holdout_seed + int(episode_index)),
+                apply_local_classifier_(
+                    detector, prior, local_rows, device, settings, gamma.policy.translate_phi,
+                    holdout_seed + int(episode_index),
                 )
             detector.eval()
             score = _score_adapted_episode(detector, episode_row, adapter, device, evaluation)
@@ -2477,30 +2713,45 @@ def run_retrieval_holdout(
             _restore(snapshot)
             reference_rows = adapter.build_episode_records(episode, roles=("reference",))
             local_rows = list(support) + list(reference_rows)
-            k1_trans_score = None
-            if translate_on:
-                k1_trans_score = _adapt_score(index, episode, support, {}, local_rows=local_rows)
             # B：检索借用。Class 增量在转换时才作为先验。旧 ψ 不能加载时这一臂等于 K1+Trans。
             plans, borrow, parts_gate_refused, _ = _prepare_retrieval_borrow(
                 detector, snapshot, episode, keys, support, bank, gamma, values,
                 threshold, device, settings, support_grads=support_grads,
             )
             attach_first_order_ratio(plans, support_grads, query_grads, values)
+            from training.bank_plan import prior_named_from_plans
+            from training.coordinate_translate import symmetrize_class_head_
+
+            class_prior = prior_named_from_plans(plans) if translate_on else {}
+            k1_trans_score = None
+            k1_sym_score = None
+            fixed_bb_trans_score = None
+            fixed_bb_card = None
+            if translate_on:
+                k1_trans_score = _adapt_score(index, episode, support, class_prior, local_rows=local_rows)
+                fixed_bb_named, fixed_bb_card = _fixed_top1_backbone_named(plans, bank, rho=0.1)
+                fixed_bb_all = {**fixed_bb_named, **class_prior}
+                fixed_bb_trans_score = _adapt_score(index, episode, support, fixed_bb_all, local_rows=local_rows)
+                _seed_episode(index)
+                detector.train()
+                retrieval_support_adapt(detector, support, device, settings, values, {})
+                symmetrize_class_head_(detector.roi_heads.box_predictor)
+                detector.eval()
+                k1_sym_score = _score_adapted_episode(detector, episode, adapter, device, evaluation)
+                _restore(snapshot)
             if not retrieval.get("policy_ready", True):
-                borrow = {}
+                borrow = dict(class_prior)
             _seed_episode(index)
             detector.train()
-            from training.coordinate_translate import split_upstream_prior, translate_class_head_
-            from training.theta0 import _add_named_delta
+            from training.coordinate_translate import split_upstream_prior
+            from training.experience_bank import apply_local_classifier_
 
             applied, prior = split_upstream_prior(borrow) if translate_on else (borrow, {})
             retrieval_support_adapt(detector, support, device, settings, values, applied)
             if translate_on:
-                if prior:
-                    _add_named_delta(detector, prior)
-                translate_class_head_(
-                    detector, local_rows, device, float(settings["ignore_iou"]), gamma.policy.translate_phi,
-                    torch.Generator().manual_seed(holdout_seed + int(index)),
+                apply_local_classifier_(
+                    detector, prior, local_rows, device, settings, gamma.policy.translate_phi,
+                    holdout_seed + int(index),
                 )
             detector.eval()
             _seed_episode(index)
@@ -2514,11 +2765,26 @@ def run_retrieval_holdout(
                 "k0": k0_score,
                 "null": null_score,
                 "k1_trans": k1_trans_score,
+                "fixed_bb_trans": fixed_bb_trans_score,
+                "fixed_bb_card": fixed_bb_card,
+                "k1_symmetrize": k1_sym_score,
                 "borrow": borrow_score,
                 "ap50_trans_minus_k1": None if k1_trans_score is None else float(k1_trans_score["ap50"]) - float(null_score["ap50"]),
+                "ap50_fixed_bb_minus_k1": None if fixed_bb_trans_score is None else float(fixed_bb_trans_score["ap50"]) - float(null_score["ap50"]),
+                "ap50_fixed_bb_minus_trans": (
+                    None if fixed_bb_trans_score is None or k1_trans_score is None
+                    else float(fixed_bb_trans_score["ap50"]) - float(k1_trans_score["ap50"])
+                ),
+                "ap50_sym_minus_k1": None if k1_sym_score is None else float(k1_sym_score["ap50"]) - float(null_score["ap50"]),
                 "ap50_borrow_minus_trans": (
                     None if k1_trans_score is None else float(borrow_score["ap50"]) - float(k1_trans_score["ap50"])
                 ),
+                "ap50_borrow_minus_fixed_bb": (
+                    None if fixed_bb_trans_score is None else float(borrow_score["ap50"]) - float(fixed_bb_trans_score["ap50"])
+                ),
+                "policy_ready": bool(retrieval.get("policy_ready", True)),
+                "phi_source": "checkpoint" if retrieval.get("policy_ready", True) else "config_init",
+                "executed_arm": "borrow_trans" if retrieval.get("policy_ready", True) else "fallback_k1_trans",
                 "query_loss_null": query_loss_null,
                 "query_loss_borrow": query_loss_borrow,
                 "counterfactual_utility": utility_exact,
@@ -2604,13 +2870,14 @@ def run_retrieval_holdout(
                 )
             else:
                 trans_txt = "-" if k1_trans_score is None else f"{k1_trans_score['ap50']:.4f}"
+                sym_txt = "-" if k1_sym_score is None else f"{k1_sym_score['ap50']:.4f}"
                 print(
                     f"留出 {index}/{len(episodes)} {episode['episode_id']} "
                     f"k0={k0_score['ap50']:.4f} k1={null_score['ap50']:.4f} "
-                    f"k1_trans={trans_txt} "
+                    f"k1_sym={sym_txt} k1_trans={trans_txt} "
                     f"borrow={borrow_score['ap50']:.4f} delta={row['ap50_delta']:+.4f} "
                     f"U={utility_exact:+.4f} "
-                    f"inject={sum(int(plan['inject']) for plan in plans)}/{len(plans)} R[{ratio_text}]",
+                    f"inject={sum(int(plan['inject'] and not plan.get('prior_fixed')) for plan in plans)}/{len(plans)} R[{ratio_text}]",
                     flush=True,
                 )
             _write_report(path, result)
@@ -2676,6 +2943,26 @@ def run_retrieval_holdout(
         borrow_summary = _macro(borrow_rows)
         k1_trans_rows = [row["k1_trans"] for row in result["episodes"].values() if row.get("k1_trans")]
         k1_trans_summary = None if not k1_trans_rows else _macro(k1_trans_rows)
+        fixed_bb_rows = [row["fixed_bb_trans"] for row in result["episodes"].values() if row.get("fixed_bb_trans")]
+        fixed_bb_summary = None if not fixed_bb_rows else _macro(fixed_bb_rows)
+        k1_sym_rows = [row["k1_symmetrize"] for row in result["episodes"].values() if row.get("k1_symmetrize")]
+        k1_sym_summary = None if not k1_sym_rows else _macro(k1_sym_rows)
+
+        def _family_interval(rows: list[dict]) -> dict | None:
+            by_family: dict[str, list[float]] = {}
+            for row in rows:
+                by_family.setdefault(str(row.get("family_id") or row.get("product")), []).append(float(row["ap50"]))
+            if not by_family:
+                return None
+            means = [sum(values) / len(values) for values in by_family.values()]
+            n = len(means)
+            mean = float(sum(means) / n)
+            if n < 2:
+                return {"n_families": n, "mean": mean, "std": None, "ci95": None}
+            var = sum((value - mean) ** 2 for value in means) / float(n - 1)
+            std = float(var ** 0.5)
+            half = 1.96 * std / (n ** 0.5)
+            return {"n_families": n, "mean": mean, "std": std, "ci95": [mean - half, mean + half]}
         deltas = [float(result["episodes"][eid]["ap50_delta"]) for eid in result["episodes"]]
         k1_minus_k0 = [float(result["episodes"][eid]["ap50_k1_minus_k0"]) for eid in result["episodes"]]
         ap75_deltas = [
@@ -2709,10 +2996,31 @@ def run_retrieval_holdout(
             "k0": k0_summary,
             "null": null_summary,
             "k1_trans": k1_trans_summary,
+            "fixed_bb_trans": fixed_bb_summary,
+            "k1_symmetrize": k1_sym_summary,
             "borrow": borrow_summary,
+            "family_interval": {
+                "k1": _family_interval(null_rows),
+                "k1_trans": None if not k1_trans_rows else _family_interval(k1_trans_rows),
+                "fixed_bb_trans": None if not fixed_bb_rows else _family_interval(fixed_bb_rows),
+                "k1_symmetrize": None if not k1_sym_rows else _family_interval(k1_sym_rows),
+                "borrow": _family_interval(borrow_rows),
+            },
             "ap50_trans_minus_k1_product_macro": (
                 None if k1_trans_summary is None else
                 float(k1_trans_summary["product_macro"]["ap50"]) - float(null_summary["product_macro"]["ap50"])
+            ),
+            "ap50_fixed_bb_minus_k1_product_macro": (
+                None if fixed_bb_summary is None else
+                float(fixed_bb_summary["product_macro"]["ap50"]) - float(null_summary["product_macro"]["ap50"])
+            ),
+            "ap50_borrow_minus_fixed_bb_product_macro": (
+                None if fixed_bb_summary is None else
+                float(borrow_summary["product_macro"]["ap50"]) - float(fixed_bb_summary["product_macro"]["ap50"])
+            ),
+            "ap50_sym_minus_k1_product_macro": (
+                None if k1_sym_summary is None else
+                float(k1_sym_summary["product_macro"]["ap50"]) - float(null_summary["product_macro"]["ap50"])
             ),
             "ap50_borrow_minus_trans_product_macro": (
                 None if k1_trans_summary is None else
@@ -2816,6 +3124,7 @@ def run_holdout(
     eval_split: str = "holdout",
     factorial_temperature: float | None = None,
     max_episodes: int = 0,
+    allow_policy_fallback: bool = False,
 ) -> dict:
     fomaml = Path(fomaml)
     query_best = fomaml.parent / "query_best.pt" if fomaml.name == "last.pt" else fomaml
@@ -2831,6 +3140,7 @@ def run_holdout(
                 eval_split=eval_split,
                 factorial_temperature=factorial_temperature,
                 max_episodes=max_episodes,
+                allow_policy_fallback=allow_policy_fallback,
             )
     if factorial or eval_split != "holdout":
         raise ValueError("析因诊断只适用于检索式检查点")
