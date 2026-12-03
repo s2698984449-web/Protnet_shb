@@ -12,11 +12,10 @@ from training.experience_bank import (
 )
 from training.retrieval_memory import MODULES
 from training.transfer_policy import (
-    ALIGN_FEATURE_DIM, PACKAGE_NAMES, POLICY_KIND, UPSTREAM_OF, ApUtilityHead, card_pair_policy_loss,
+    ALIGN_FEATURE_DIM, POLICY_KIND, UPSTREAM_OF, ApUtilityHead, card_pair_policy_loss,
     card_probe_policy_loss, card_support_align_features, counterfactual_policy_loss, decide_inject,
     encode_upstream_state, first_order_card_listwise_loss, first_order_gate_loss,
-    first_order_gate_report, hard_borrow_gate, hard_package_choice, mix_cards_from_logits,
-    null_sign_policy_loss, package_availability, package_log_probs, package_select_loss,
+    first_order_gate_report, hard_borrow_gate, mix_cards_from_logits, null_sign_policy_loss,
     plan_decision_features, rho_pair_policy_loss, rho_probe_policy_loss, risk_constrained_score,
     smooth_utility_features, utility_ap_sign_agreement,
 )
@@ -121,8 +120,6 @@ class TransferPolicyTest(unittest.TestCase):
         bank = _bank()
         key = torch.tensor([4.0, 0.0, 0.0, 0.0])
         controller = GammaController()
-        controller.policy.package_select_enabled = False
-        controller.policy.exact_gate_enabled = True
         controller.policy.policy_grad_accum_steps = 1
         with torch.no_grad():
             controller.policy.policy.null_head.bias.fill_(8.0)
@@ -355,11 +352,7 @@ class TransferPolicyTest(unittest.TestCase):
         self.assertEqual(controller.policy.fo_label_parts, {})
         self.assertFalse(controller.policy.fo_inject_parts_gate)
         self.assertEqual(controller.policy.fo_gate_loss_modules, {"Backbone"})
-        self.assertTrue(controller.policy.package_select_enabled)
-        self.assertFalse(controller.policy.exact_gate_enabled)
-        self.assertAlmostEqual(float(controller.policy.package_select_rho), 0.1, places=5)
-        self.assertEqual(int(controller.policy.package_select_slots), 2)
-        self.assertAlmostEqual(float(controller.policy.exact_gate_loss_weight), 0.8, places=5)
+        self.assertTrue(controller.policy.exact_gate_enabled)
         self.assertAlmostEqual(float(controller.policy.fo_gate_loss_weight), 0.0, places=5)
         self.assertAlmostEqual(float(controller.policy.rho_max_for("Backbone")), 0.12, places=5)
         self.assertAlmostEqual(float(controller.policy.rho_max_for("Where")), 0.30, places=5)
@@ -638,8 +631,6 @@ class TransferPolicyTest(unittest.TestCase):
 
     def test_exact_gate_negative_utility_pushes_toward_null(self):
         controller = GammaController()
-        controller.policy.package_select_enabled = False
-        controller.policy.exact_gate_enabled = True
         controller.policy.policy_grad_accum_steps = 1
         plan = self._borrowing_plan(_bank(), controller)
         before = float(controller.policy.policy.null_head.bias.detach()[0])
@@ -904,52 +895,7 @@ class TransferPolicyTest(unittest.TestCase):
         self.assertEqual(float(restored.policy.translate_phi.values()["beta"]), 1.0)
         self.assertEqual(float(restored.policy.translate_phi.values()["hard_fraction"]), 0.0)
 
-    def test_package_log_probs_and_select_loss(self):
-        controller = GammaController()
-        bank = _bank()
-        plans = plan_modules_in_graph_order(
-            bank,
-            {
-                "Appearance": torch.tensor([4.0, 0.0, 0.0, 0.0]),
-                "Morphology": torch.tensor([4.0, 0.0, 0.0, 0.0]),
-                "Difference": torch.tensor([4.0, 0.0, 0.0, 0.0]),
-            },
-            excluded_group=1,
-            allowed_families={"mvtec:bottle"},
-            controller=controller,
-            allow_borrow=True,
-            step_l2={module: 1.0 for module in MODULES},
-        )
-        available = package_availability(plans, slots=2)
-        self.assertTrue(available["none"])
-        self.assertTrue(available["bb0"])
-        self.assertTrue(available["roi0"])
-        log_probs, names, available = package_log_probs(plans, slots=2, temperature=0.5)
-        self.assertEqual(names, PACKAGE_NAMES)
-        self.assertEqual(tuple(log_probs.shape), (5,))
-        self.assertAlmostEqual(float(log_probs.exp().sum()), 1.0, places=5)
-        choice = hard_package_choice(log_probs, names, available)
-        self.assertIn(choice, names)
-        aps = {name: 0.20 for name in names}
-        aps["bb0"] = 0.30
-        loss, stats = package_select_loss(
-            log_probs, names, available, aps,
-            deadzone=0.005, loss_weight=1.0, weight_mode="magnitude",
-            magnitude_cap=0.10, magnitude_scale=0.02,
-        )
-        self.assertIsNotNone(loss)
-        self.assertEqual(stats["target"], "bb0")
-        self.assertGreater(float(loss.detach()), 0.0)
-        loss.backward()
-        from training.bank_plan import apply_package_choice
-
-        applied = apply_package_choice(plans, bank, "bb0", rho=0.1)
-        self.assertEqual(applied, "bb0")
-        by_module = {plan["module"]: plan for plan in plans}
-        self.assertTrue(by_module["Backbone"]["inject"])
-        self.assertFalse(by_module["RoiFeature"]["inject"])
-        self.assertEqual(int(by_module["Backbone"].get("package_slot")), 0)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     unittest.main()

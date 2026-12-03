@@ -109,21 +109,8 @@ first_order:
   inject_parts_gate: false
 # v5.5 主门控监督：本步 LOO/Add-One 精确效用的符号直接训练 null_logit。
 # label_parts 中的模块用分项损失算同一反事实差；跨步按模块正负频次再平衡。
-# H2：按条在 {不借上游, bb0, bb1, roi0, roi1} 五选一；标签是整套 Query AP。
-# 开启后训练跳过单模块 LOO/exact_gate 与 ρ/卡探针；推理互斥只开一套。
-package_select:
-  enabled: true
-  rho: 0.1
-  slots: 2
-  deadzone: 0.005
-  loss_weight: 1.0
-  # 与 exact_gate 同口径：w = min(最优−次优, cap) / scale
-  weight_mode: magnitude
-  magnitude_cap: 0.10
-  magnitude_scale: 0.02
 exact_gate:
-  # package_select 开启时本块不参与训练；保留配置便于回退 H1。
-  enabled: false
+  enabled: true
   # 回调至 0.8 + policy_adam_lr=0.001：避免 v5.6 6 倍过猛步长把 null_head.bias 推入全拒饱和区。
   loss_weight: 0.8
   deadzone: 0.005

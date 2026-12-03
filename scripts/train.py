@@ -105,16 +105,8 @@ def main() -> None:
         help="先验留出 metrics.json；若提供则只消融其中「损失↓且 AP↓」的 Episode",
     )
     holdout.add_argument(
-        "--factorial", action="store_true",
-        help="固定检查点的 θ/ψ，强制打开候选增量，析因模块开关、ρ 倍率和 Top-1",
-    )
-    holdout.add_argument(
         "--eval-split", choices=("holdout", "meta_val"), default="holdout",
-        help="Episode 划分。坐标探针必须 meta_val；析因 holdout 只报告，meta_val 用于选模",
-    )
-    holdout.add_argument(
-        "--factorial-temperature", type=float, default=None,
-        help="4 卡 Softmax 温度；省略时用策略对象上的 card_temperature。v5.6 复现请传 0.5",
+        help="Episode 划分。meta_val 用于选模，holdout 只做最终核对",
     )
     holdout.add_argument(
         "--allow-policy-fallback", action="store_true",
@@ -123,40 +115,6 @@ def main() -> None:
     holdout.add_argument(
         "--max-episodes", type=int, default=0,
         help="只跑前若干条，0 表示该 split 全部。用于冒烟",
-    )
-    holdout.add_argument(
-        "--coordinate-probe", action="store_true",
-        help="P0：冻结底座上比较直接相加与翻译后的下游 AP 变号，不训练",
-    )
-    holdout.add_argument(
-        "--experience-bank", type=Path, default=None,
-        help="坐标探针使用的经验库目录",
-    )
-    holdout.add_argument("--probe-rho", type=float, default=0.1, help="坐标探针注入强度 ρ")
-    holdout.add_argument("--ridge-lambda", type=float, default=1.0, help="分类头翻译的岭回归强度")
-    holdout.add_argument(
-        "--support-loo", action="store_true",
-        help="坐标探针改用 Support 留一分数，只比较翻译臂和 K1",
-    )
-    holdout.add_argument(
-        "--translation-ablation", action="store_true",
-        help="翻译链消融：借多少、组合、适应步、分类翻译和框修正",
-    )
-    holdout.add_argument(
-        "--negative-keep", choices=("random", "hard_first"), default="random",
-        help="坐标探针负框截断。复现 P0 三个数必须用 random",
-    )
-    holdout.add_argument(
-        "--compare-negative-keep", action="store_true",
-        help="V6：A=random，B=等量替换高分 R。冻结初始 φ β=0.5，另开 run-name，不要和 P0 三个数混跑",
-    )
-    holdout.add_argument(
-        "--phi-pair-ablation", action="store_true",
-        help="Meta-Val：P0 φ 与检查点 φ 下，仅 Class / 强制 Top-1 Backbone / 强制 Top-1 Roi",
-    )
-    holdout.add_argument(
-        "--joint-pair-probe", action="store_true",
-        help="Meta-Val：Backbone×Roi 前两张卡的 9 格完整方案对比（含不借），固定 Class+Trans 与 ρ",
     )
 
     rpn = commands.add_parser("diagnose-rpn", help="诊断 RPN 各阶段覆盖")
@@ -209,54 +167,13 @@ def main() -> None:
                 max_families=args.max_families or None,
                 tasks_per_family=args.tasks_per_family or None,
             )
-    elif args.command == "holdout" and args.phi_pair_ablation:
-        from training.coordinate_probe import run_phi_pair_ablation
-
-        if args.experience_bank is None:
-            raise ValueError("φ 配对消融需要 --experience-bank")
-        if str(args.eval_split) != "meta_val":
-            raise ValueError("φ 配对消融必须加 --eval-split meta_val")
-        if bool(args.coordinate_probe):
-            raise ValueError("φ 配对消融不要和 --coordinate-probe 一起开")
-        run_phi_pair_ablation(
-            args.supervised, args.fomaml, args.experience_bank, args.run_name,
-            device=args.device, rho=float(args.probe_rho),
-        )
-    elif args.command == "holdout" and (args.coordinate_probe or args.joint_pair_probe):
-        from training.coordinate_probe import run_coordinate_probe
-
-        if args.experience_bank is None:
-            raise ValueError("坐标探针需要 --experience-bank")
-        if str(args.eval_split) != "meta_val":
-            raise ValueError("坐标探针必须加 --eval-split meta_val，不能用默认 holdout")
-        if bool(args.joint_pair_probe) and bool(args.coordinate_probe):
-            raise ValueError("--joint-pair-probe 不要和 --coordinate-probe 一起开；只加前者即可")
-        if bool(args.joint_pair_probe) and (
-            bool(args.translation_ablation) or bool(args.support_loo) or bool(args.compare_negative_keep)
-        ):
-            raise ValueError("--joint-pair-probe 不要和翻译消融 / Support 留一 / 等量替换一起开")
-        run_coordinate_probe(
-            args.supervised, args.fomaml, args.experience_bank, args.run_name,
-            device=args.device, max_episodes=int(args.max_episodes or 0),
-            rho=float(args.probe_rho), ridge_lambda=float(args.ridge_lambda),
-            support_loo=bool(args.support_loo),
-            ablation=bool(args.translation_ablation),
-            joint_pair=bool(args.joint_pair_probe),
-            negative_keep=str(args.negative_keep),
-            compare_negative_keep=bool(args.compare_negative_keep),
-            eval_split=str(args.eval_split),
-        )
     elif args.command == "holdout":
-        if bool(args.compare_negative_keep) or str(args.negative_keep) != "random":
-            raise ValueError("负框截断开关只用于 --coordinate-probe")
         run_holdout(
             args.supervised, args.fomaml, args.run_name, args.device, args.decode_workers,
             null_eval_threshold=args.null_eval_threshold,
             module_ablation=bool(args.module_ablation),
             ablation_from=args.ablation_from,
-            factorial=bool(args.factorial),
             eval_split=args.eval_split,
-            factorial_temperature=args.factorial_temperature,
             max_episodes=int(args.max_episodes or 0),
             allow_policy_fallback=bool(args.allow_policy_fallback),
         )

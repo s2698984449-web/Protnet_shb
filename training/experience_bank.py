@@ -2016,25 +2016,6 @@ def retrieval_fomaml_step(
         and (not bool(settings.get("v6_diagnose")))
         and int(settings.get("epoch") or 1) <= int(getattr(controller.policy, "phi_warmup_epochs", 0) or 0)
     )
-    package_on = bool(getattr(controller.policy, "package_select_enabled", False)) and allow_borrow and not skip_psi
-    package_choice = "none"
-    package_logp = None
-    package_names = ()
-    package_available = {}
-    if package_on:
-        from training.bank_plan import apply_package_choice
-        from training.transfer_policy import hard_package_choice, package_log_probs
-
-        package_logp, package_names, package_available = package_log_probs(
-            plans,
-            slots=int(getattr(controller.policy, "package_select_slots", 2)),
-            temperature=float(getattr(controller.policy, "card_temperature", 0.5)),
-        )
-        package_choice = hard_package_choice(package_logp, package_names, package_available)
-        package_choice = apply_package_choice(
-            plans, bank, package_choice,
-            rho=float(getattr(controller.policy, "package_select_rho", 0.1)),
-        )
     psi_gate = {
         plan["module"]: {
             "p_null": float(plan.get("null_probability") or 1.0),
@@ -2049,7 +2030,7 @@ def retrieval_fomaml_step(
     }
     loo_modules: list[str] = []
     force_closed: list[str] = []
-    if allow_borrow and not skip_psi and not package_on:
+    if allow_borrow and not skip_psi:
         loo_modules = controller.policy.next_loo_modules()
         prob = float(getattr(controller.policy, "force_close_prob", 0.0) or 0.0)
         to_close = []
@@ -2067,7 +2048,7 @@ def retrieval_fomaml_step(
     retrieval_seconds = perf_counter() - started
     gate_borrow_by_support(plans, gate_grads)
     parts_gate_refused: list[str] = []
-    if allow_borrow and not package_on:
+    if allow_borrow:
         parts_gate_refused = support_parts_gate(
             detector, plans, support_records, controller, device, settings, bank["layouts"],
         )
@@ -2207,91 +2188,7 @@ def retrieval_fomaml_step(
     utility = float(loss_null - loss_borrow)
     rho_probe = None
     card_probe = None
-    package_probe = None
-    package_aps: dict[str, float] = {}
-    if package_on and use_ap_labels:
-        from training.bank_plan import package_named_catalog, prior_named_from_plans
-        from training.evaluation import evaluate_detector
-        from training.transfer_policy import package_select_loss
-
-        evaluation = _cached_ap_evaluation()
-        product = f"{episode['dataset_id']}:{episode['product_id']}"
-        class_only = prior_named_from_plans(plans) if translate_on else {}
-        catalog = package_named_catalog(
-            plans, bank,
-            rho=float(getattr(controller.policy, "package_select_rho", 0.1)),
-            slots=int(getattr(controller.policy, "package_select_slots", 2)),
-        )
-
-        def _goodness(named: dict) -> float:
-            detector.load_state_dict(snapshot, strict=True)
-            torch.set_rng_state(rng_cpu)
-            if rng_cuda is not None:
-                torch.cuda.set_rng_state(rng_cuda, device)
-            upstream, prior = split_upstream_prior(named) if translate_on else (named, {})
-            if translate_on and not prior and class_only:
-                prior = class_only
-            retrieval_support_adapt(
-                detector, support_records, device, settings, alphas, upstream,
-                keep_state=False,
-            )
-            if translate_on:
-                apply_local_classifier_(
-                    detector, prior, local_records, device, settings, phi, translate_seed,
-                )
-            detector.eval()
-            metrics = evaluate_detector(detector, [episode], adapter, device, evaluation)
-            score = float(metrics["per_product"][product]["ap50"])
-            del metrics
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
-            return score
-
-        part_t = perf_counter()
-        for name, upstream_named in catalog.items():
-            payload = dict(upstream_named)
-            if class_only:
-                payload.update(class_only)
-            package_aps[name] = float(_goodness(payload))
-        outer_parts["loo"] = perf_counter() - part_t
-        outer_parts["probes"] = 0.0
-        module_utilities, loo_kinds, gate_utilities = {}, {}, {}
-        if package_aps:
-            none_ap = float(package_aps.get("none", ap_full if ap_full is not None else 0.0))
-            chosen_ap = float(package_aps.get(package_choice, ap_full if ap_full is not None else none_ap))
-            utility = float(chosen_ap - none_ap)
-            if ap_full is None:
-                ap_full = chosen_ap
-        package_loss = None
-        package_stats = {"skipped": "no_log_probs"}
-        if package_logp is not None:
-            package_loss, package_stats = package_select_loss(
-                package_logp, package_names, package_available, package_aps,
-                deadzone=float(getattr(controller.policy, "package_select_deadzone", 0.005)),
-                loss_weight=float(getattr(controller.policy, "package_select_loss_weight", 1.0)),
-                weight_mode=str(getattr(controller.policy, "package_select_weight_mode", "magnitude")),
-                magnitude_cap=float(getattr(controller.policy, "package_select_magnitude_cap", 0.10)),
-                magnitude_scale=float(getattr(controller.policy, "package_select_magnitude_scale", 0.02)),
-            )
-        package_probe = {
-            "choice": package_choice,
-            "target": package_stats.get("target"),
-            "gap": package_stats.get("gap"),
-            "weight": package_stats.get("weight"),
-            "skipped": package_stats.get("skipped"),
-            "aps": {name: float(value) for name, value in package_aps.items()},
-            "available": dict(package_available),
-        }
-        if package_loss is not None:
-            controller.policy.begin_policy_backward()
-            controller.policy.finish_policy_backward(package_loss)
-            package_probe["loss"] = float(package_loss.detach())
-        else:
-            package_probe["loss"] = None
-        diagnose_replay = None
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
-    elif allow_borrow and loo_modules and use_ap_labels:
+    if allow_borrow and loo_modules and use_ap_labels:
         from training.coordinate_translate import goodness_module_utilities
         from training.evaluation import evaluate_detector
 
@@ -2503,30 +2400,7 @@ def retrieval_fomaml_step(
             plans, module_utilities,
             corr_min_cards=int(getattr(controller.policy, "fo_corr_min_cards", 3)),
         )
-    if package_on:
-        proxy = {
-            "loss": 0.0 if package_probe is None or package_probe.get("loss") is None else float(package_probe["loss"]),
-            "module_utilities": {},
-            "dots": {module: 0.0 for module in MODULES},
-            "gain_grads": {module: 0.0 for module in MODULES},
-            "ap_loss": None,
-            "ap_prediction": None,
-            "sign_agreement": None,
-            "rho_probe": None,
-            "card_probe": None,
-            "package_probe": package_probe,
-            "fo_gate": fo_gate,
-            "fo_card_loss": None,
-            "fo_gate_loss": None,
-            "exact_gate_loss": None,
-            "exact_gate_stats": {
-                module: {"positive": 0, "negative": 0, "deadzone": 0, "skipped": 0}
-                for module in MODULES
-            },
-            "gate_pairs": [],
-            "loss_grad_norms": {},
-        }
-    elif allow_borrow and (
+    if allow_borrow and (
         module_utilities or rho_probe or card_probe or ap_targets is not None
         or (fo_gate is not None and bool(getattr(controller.policy, "fo_supervise", False)))
     ):
@@ -2602,8 +2476,6 @@ def retrieval_fomaml_step(
         "parts_gate_refused": list(parts_gate_refused),
         "rho_probe": rho_probe,
         "card_probe": card_probe,
-        "package_probe": package_probe,
-        "package_choice": package_choice if package_on else None,
         "sign_agreement": proxy.get("sign_agreement"),
         "fo_gate": proxy.get("fo_gate") if proxy.get("fo_gate") is not None else fo_gate,
         "fo_card_loss": proxy.get("fo_card_loss"),
